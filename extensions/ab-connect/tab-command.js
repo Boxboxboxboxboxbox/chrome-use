@@ -143,6 +143,9 @@ export async function sendTabCommand(tabId, method, params, childSessionId, deps
   } catch (e) {
     if (isRelayTimeoutError(e)) {
       markTimedOut(deps.health, tabId, method)
+      // A capture cannot be cancelled through CDP. Ask the relay to abort the
+      // pending command so it does not stay pending after the client gave up.
+      if (isScreenshotCapture(method)) void Promise.resolve(deps.abortCapture?.(tabId)).catch(() => {})
       throw e
     }
     if (isDebuggerAccessDenied(e)) {
@@ -180,7 +183,10 @@ export async function sendTabCommand(tabId, method, params, childSessionId, deps
         },
       )
     } catch (retryError) {
-      if (isRelayTimeoutError(retryError)) markTimedOut(deps.health, recoveredTabId, method)
+      if (isRelayTimeoutError(retryError)) {
+        markTimedOut(deps.health, recoveredTabId, method)
+        if (isScreenshotCapture(method)) void Promise.resolve(deps.abortCapture?.(recoveredTabId)).catch(() => {})
+      }
       // The initial attempt may have been rejected before dispatch, but the
       // attempt after reattachment can execute before losing its response.
       if (!REPEATABLE_COMMAND.test(method)) throw unconfirmedActionError(method, retryError)

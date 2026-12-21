@@ -66,6 +66,14 @@ pub fn classify_error(message: &str) -> ErrorMetadata {
             retryable: false,
         };
     }
+    // A command sent after the session ended (`close`, `done`, last tab): the
+    // clear refusal carries its own code and is safe to retry after `open`.
+    if lower.starts_with("session_ended:") {
+        return ErrorMetadata {
+            code: "session_ended",
+            retryable: false,
+        };
+    }
     if lower.contains("action_outcome_unknown:") {
         return ErrorMetadata {
             code: "action_outcome_unknown",
@@ -312,6 +320,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn an_ended_session_refusal_is_not_retried() {
+        let metadata = classify_error(
+            "session_ended: session 'cu-life' has ended, so it has no tabs. Run `chrome-use open <url>` to start a new task.",
+        );
+        assert_eq!(metadata.code, "session_ended");
+        assert!(!metadata.retryable);
+    }
 
     #[test]
     fn a_cover_review_refusal_is_not_a_retryable_publish() {

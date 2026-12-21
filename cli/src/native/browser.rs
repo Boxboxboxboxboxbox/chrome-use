@@ -4827,6 +4827,9 @@ pub struct BrowserManager {
     pages: Vec<PageInfo>,
     active_page_index: usize,
     default_timeout_ms: u64,
+    /// Per-command load-wait budget override (`open --timeout`). Cleared after
+    /// the command; `None` uses `default_timeout_ms`.
+    navigation_timeout_ms: Option<u64>,
     /// Stored download path from launch options, re-applied to new contexts (e.g., recording)
     pub download_path: Option<String>,
     /// Whether to ignore HTTPS certificate errors, re-applied to new contexts (e.g., recording)
@@ -5138,6 +5141,7 @@ impl BrowserManager {
                 pages: Vec::new(),
                 active_page_index: 0,
                 default_timeout_ms: 25_000,
+            navigation_timeout_ms: None,
                 download_path: download_path.clone(),
                 ignore_https_errors,
                 visited_origins: HashSet::new(),
@@ -5277,6 +5281,7 @@ impl BrowserManager {
             pages: Vec::new(),
             active_page_index: 0,
             default_timeout_ms: 25_000,
+            navigation_timeout_ms: None,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -7742,7 +7747,7 @@ impl BrowserManager {
                 wait_until,
                 &session_id,
                 &mut lifecycle_rx,
-                self.default_timeout_ms,
+                self.navigation_timeout_ms(),
             );
             tokio::pin!(lifecycle);
             let pdf_watch = self.wait_for_pdf_viewer(&session_id, Duration::from_millis(2000));
@@ -7780,7 +7785,7 @@ impl BrowserManager {
                 let continued = resolve_incomplete_navigation(
                     url,
                     wait_until,
-                    self.default_timeout_ms,
+                    self.navigation_timeout_ms(),
                     elapsed_ms,
                     &e,
                     nav_result.loader_id.as_deref(),
@@ -7888,6 +7893,9 @@ impl BrowserManager {
         }
 
         let mut out = json!({ "url": page_url, "title": title });
+        if let Some(status) = self.navigation_http_status().await {
+            out["httpStatus"] = json!(status);
+        }
         if let Some(w) = nav_warning {
             out["warning"] = json!(w);
         }
@@ -7929,8 +7937,11 @@ impl BrowserManager {
         let mut unfinished = None;
         let mut pdf_viewer = false;
         if wait_until != WaitUntil::None {
-            let lifecycle =
-                self.wait_for_lifecycle_external(wait_until, &session_id, self.default_timeout_ms);
+            let lifecycle = self.wait_for_lifecycle_external(
+                wait_until,
+                &session_id,
+                self.navigation_timeout_ms(),
+            );
             tokio::pin!(lifecycle);
             let pdf_watch = self.wait_for_pdf_viewer(&session_id, Duration::from_millis(2500));
             tokio::pin!(pdf_watch);
@@ -8011,7 +8022,7 @@ impl BrowserManager {
         resolve_incomplete_navigation(
             url,
             wait_until,
-            self.default_timeout_ms,
+            self.navigation_timeout_ms(),
             started.elapsed().as_millis() as u64,
             error,
             None,
@@ -8125,6 +8136,9 @@ impl BrowserManager {
             }
         }
         let mut out = json!({ "url": page_url, "title": title });
+        if let Some(status) = self.navigation_http_status().await {
+            out["httpStatus"] = json!(status);
+        }
         if let Some(continued) = unfinished {
             out["warning"] = json!(continued.warning);
             if !continued.commit_verified {
@@ -8274,7 +8288,7 @@ impl BrowserManager {
                         wait_until,
                         &session_id,
                         &mut rx,
-                        self.default_timeout_ms,
+                        self.navigation_timeout_ms(),
                     )
                     .await
                 }
@@ -8284,7 +8298,7 @@ impl BrowserManager {
                     } else {
                         "Page.domContentEventFired"
                     };
-                    let timeout = Duration::from_millis(self.default_timeout_ms);
+                    let timeout = Duration::from_millis(self.navigation_timeout_ms());
                     let wait = async {
                         loop {
                             match rx.recv().await {
@@ -9119,6 +9133,35 @@ impl BrowserManager {
 
     pub fn default_timeout_ms(&self) -> u64 {
         self.default_timeout_ms
+    }
+
+    /// Set (or clear) the load-wait budget for the next navigation command.
+    pub fn set_navigation_timeout_ms(&mut self, ms: Option<u64>) {
+        self.navigation_timeout_ms = ms;
+    }
+
+    /// The load-wait budget a navigation uses: the per-command override, else
+    /// `default_timeout_ms`.
+    fn navigation_timeout_ms(&self) -> u64 {
+        self.navigation_timeout_ms.unwrap_or(self.default_timeout_ms)
+    }
+
+    /// The HTTP status of the main-frame navigation response when Chrome
+    /// reports one (`PerformanceNavigationTiming.responseStatus`). 0 and
+    /// undefined (about:blank, data:, older Chrome) are left out.
+    async fn navigation_http_status(&self) -> Option<u64> {
+        let value = tokio::time::timeout(
+            Duration::from_millis(800),
+            self.evaluate_simple(
+                "performance.getEntriesByType('navigation')[0]?.responseStatus",
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        value
+            .as_u64()
+            .filter(|status| (100..=599).contains(status))
     }
 
     /// Checks if the CDP connection is alive by sending a `Browser.getVersion`
@@ -11008,6 +11051,7 @@ impl BrowserManager {
             pages,
             active_page_index: 0,
             default_timeout_ms: 25_000,
+            navigation_timeout_ms: None,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -14282,6 +14326,7 @@ async fn initialize_lightpanda_manager(
             pages: Vec::new(),
             active_page_index: 0,
             default_timeout_ms: 25_000,
+            navigation_timeout_ms: None,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -18601,6 +18646,7 @@ mod relay_upload_tests {
             pages: Vec::new(),
             active_page_index: 0,
             default_timeout_ms: 25_000,
+            navigation_timeout_ms: None,
             download_path: None,
             ignore_https_errors: false,
             visited_origins: HashSet::new(),
@@ -19667,13 +19713,18 @@ fn validate_screenshot_window_preparation(
     }
     let state = value["state"].as_str().ok_or_else(invalid)?;
     let before = value["before"].as_str().ok_or_else(invalid)?;
+    // An agent-owned tab's minimized window is restored in the background by
+    // the extension (`automatic: true`) without `--allow-window-restore`.
+    let automatic = value.get("automatic").and_then(Value::as_bool).unwrap_or(false);
     if value["applicable"] != true
         || value["windowId"].as_i64().filter(|id| *id >= 0).is_none()
         || !matches!(
             state,
             "normal" | "maximized" | "fullscreen" | "locked-fullscreen"
         )
-        || (restored && (!allow_restore || before != "minimized" || state != "normal"))
+        || (restored
+            && ((!allow_restore && !automatic) || before != "minimized" || state != "normal"))
+        || (automatic && !restored)
         || (!restored && before != state)
     {
         return Err(invalid());
@@ -20104,6 +20155,20 @@ mod protected_url_tests {
 #[cfg(test)]
 mod screenshot_window_preparation_tests {
     use super::*;
+
+    #[test]
+    fn agent_owned_automatic_restore_needs_no_explicit_permission() {
+        let automatic = serde_json::json!({"platform":"win","applicable":true,"windowId":9,
+            "before":"minimized","state":"normal","restored":true,"automatic":true});
+        assert!(validate_screenshot_window_preparation(automatic.clone(), false).is_ok());
+        assert!(validate_screenshot_window_preparation(automatic.clone(), true).is_ok());
+        let mut no_restore = automatic.clone();
+        no_restore["restored"] = serde_json::json!(false);
+        assert!(validate_screenshot_window_preparation(no_restore, false).is_err());
+        let mut wrong_before = automatic;
+        wrong_before["before"] = serde_json::json!("normal");
+        assert!(validate_screenshot_window_preparation(wrong_before, false).is_err());
+    }
 
     #[test]
     fn window_restoration_requires_permission_and_observed_normal_state() {
@@ -20670,5 +20735,98 @@ mod hard_case_nav_tests {
         let note = blocked_renderer_note(true, &json!({"targetInfos":[]})).expect("blocked");
         assert!(note.contains("not responding"), "{note}");
         assert_eq!(blocked_renderer_note(false, &print), None);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_nav_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn page(tab_id: u32, target_id: &str, url: &str) -> PageInfo {
+        PageInfo {
+            tab_id,
+            label: None,
+            target_id: target_id.to_string(),
+            session_id: format!("S-{target_id}"),
+            url: url.to_string(),
+            title: String::new(),
+            target_type: "page".to_string(),
+        }
+    }
+
+    /// A fake page whose navigation timing reports `status` (or nothing).
+    async fn page_with_status(status: Option<u64>) -> BrowserManager {
+        let url = "http://127.0.0.1:4714/502";
+        let (endpoint, _log) = fake_cdp::start_with(move |req| match req["method"].as_str() {
+            Some("Page.getFrameTree") => json!({"frameTree": {"frame": {
+                "id": "F", "loaderId": "L1", "url": url,
+                "securityOrigin": "://", "mimeType": "text/html"}}}),
+            Some("Page.createIsolatedWorld") => json!({"executionContextId": 7}),
+            Some("Runtime.evaluate") => {
+                let expr = req["params"]["expression"].as_str().unwrap_or("");
+                if expr == "location.href" {
+                    json!({"result": {"type": "string", "value": url}})
+                } else if expr == "document.title" {
+                    json!({"result": {"type": "string", "value": "CU Life 502 Bad Gateway"}})
+                } else if expr.contains("responseStatus") {
+                    match status {
+                        Some(code) => json!({"result": {"type": "number", "value": code}}),
+                        None => json!({"result": {"type": "undefined"}}),
+                    }
+                } else {
+                    json!({"result": {"type": "string", "value": ""}})
+                }
+            }
+            _ => json!({}),
+        })
+        .await;
+        let mut mgr = BrowserManager::for_test(&endpoint, vec![page(1, "T1", url)]).await;
+        mgr.created_targets.insert("T1".to_string());
+        mgr
+    }
+
+    #[tokio::test]
+    async fn a_settled_open_reports_the_main_frame_http_status() {
+        let mut mgr = page_with_status(Some(502)).await;
+        let out = mgr
+            .settle_opened_page("http://127.0.0.1:4714/502", None)
+            .await;
+        assert_eq!(out["httpStatus"], 502, "{out}");
+        assert_eq!(out["title"], "CU Life 502 Bad Gateway", "{out}");
+
+        let mut mgr = page_with_status(None).await;
+        let out = mgr
+            .settle_opened_page("http://127.0.0.1:4714/502", None)
+            .await;
+        assert!(out.get("httpStatus").is_none(), "{out}");
+    }
+
+    #[tokio::test]
+    async fn open_wait_honors_the_navigation_timeout_override() {
+        let (endpoint, _log) = fake_cdp::start_with(|req| match req["method"].as_str() {
+            Some("Page.navigate") => json!({"frameId": "F", "loaderId": "L2"}),
+            Some("Page.getFrameTree") => json!({"frameTree": {"frame": {
+                "id": "F", "loaderId": "L1", "url": "about:blank",
+                "securityOrigin": "://", "mimeType": "text/html"}}}),
+            Some("Runtime.evaluate") => json!({"result": {"type": "object", "value": {}}}),
+            _ => json!({}),
+        })
+        .await;
+        let mut mgr = BrowserManager::for_test(&endpoint, vec![page(1, "T1", "about:blank")]).await;
+        mgr.created_targets.insert("T1".to_string());
+        mgr.set_navigation_timeout_ms(Some(200));
+        let started = std::time::Instant::now();
+        let error = mgr
+            .navigate("http://127.0.0.1:4714/slow", WaitUntil::Load)
+            .await
+            .expect_err("a load event that never comes must not become a late success");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the 200ms budget was not applied: waited {:?}",
+            started.elapsed()
+        );
+        assert!(error.contains("navigation_incomplete:"), "{error}");
+        assert!(error.contains("(upper limit 0.2s)"), "{error}");
     }
 }

@@ -1653,6 +1653,19 @@ function tabCommandDependencies() {
         throw new Error('debugger recovery refused: tab is no longer authorized');
       await chrome.debugger.detach({ tabId: id });
     },
+    // Page.captureScreenshot has no CDP cancel. Detach the debugger so Chrome
+    // rejects the pending command and frees the capture, then drop the entry:
+    // the next command re-attaches through the normal pre-dispatch recovery.
+    // This is not a health mark or a tab reset; nothing else is touched.
+    abortCapture: async id => {
+      if (tabs.get(id)?.attached !== true) return false;
+      try {
+        await withRelayTimeout(chrome.debugger.detach({ tabId: id }), 'abort timed-out screenshot capture');
+      } finally {
+        detachTab(id, false, true);
+      }
+      return true;
+    },
     attachTab,
     sendCommand: (target, command, args) => chrome.debugger.sendCommand(target, command, args),
     detachTab,
@@ -2052,7 +2065,7 @@ async function handleForwardCdpCommand(msg) {
       getTab: id => withRelayTimeout(chrome.tabs.get(id), 'screenshot tab metadata'),
       getWindow: id => withRelayTimeout(chrome.windows.get(id), 'screenshot window metadata'),
       updateWindow: (id, update) => withRelayTimeout(chrome.windows.update(id, update), 'screenshot window restoration'),
-    });
+    }, { owned: tabs.has(tabId) || agentPopups.has(tabId) });
   }
 
   if (method === 'ABExt.idleCandidates') return { entries: idleLeases.candidates() };

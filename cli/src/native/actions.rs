@@ -6006,10 +6006,15 @@ async fn launch_safari(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
 }
 
 async fn handle_navigate(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let timeout = cmd.get("timeout").and_then(Value::as_u64);
+    if let Some(mgr) = state.browser.as_mut() {
+        mgr.set_navigation_timeout_ms(timeout);
+    }
     let result = navigate_command(cmd, state).await;
     // Other callers of `navigate` do not say whether setup is pending:
     // leave the conservative answer (a new tab starts blank) for them.
     if let Some(mgr) = state.browser.as_mut() {
+        mgr.set_navigation_timeout_ms(None);
         mgr.setup_pending = true;
     }
     result

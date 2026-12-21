@@ -363,6 +363,12 @@ fn skip_for_args(args: &[String]) -> bool {
     })
 }
 
+/// Whether the daily update banner must stay off stderr for these args.
+/// `--json` output is read by scripts: keep its stderr clean.
+fn notice_suppressed_for_args(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--json")
+}
+
 /// The one stderr line, when `latest` is newer than `current`.
 fn notice_line(latest: &str, current: &str) -> Option<String> {
     is_newer(latest, current).then(|| {
@@ -394,7 +400,7 @@ pub fn maybe_notify_update() {
         // — a detached background upgrade applies install.sh in place, so the
         // user's NEXT run is on the new version.
         let started = auto_upgrade_enabled() && start_background_upgrade() == Ok(true);
-        if !update_notice_silenced(get) {
+        if !update_notice_silenced(get) && !notice_suppressed_for_args(&args) {
             if started {
                 eprintln!(
                     "{NAME} {} is being installed in the background (you have {CURRENT_VERSION}); it takes effect on your next run",
@@ -1606,6 +1612,21 @@ mod tests {
         }
         assert!(!skip_for_args(&args(&["open", "https://example.com"])));
         assert!(!skip_for_args(&args(&["snapshot", "--json"])));
+    }
+
+    #[test]
+    fn json_mode_keeps_the_update_banner_off_stderr() {
+        assert!(notice_suppressed_for_args(&args(&[
+            "open",
+            "https://example.com",
+            "--json"
+        ])));
+        assert!(notice_suppressed_for_args(&args(&["--json", "get", "title"])));
+        assert!(!notice_suppressed_for_args(&args(&[
+            "open",
+            "https://example.com"
+        ])));
+        assert!(!notice_suppressed_for_args(&args(&["snapshot"])));
     }
 
     /// On unless explicitly switched off: an opt-in kept almost everyone on

@@ -7161,7 +7161,7 @@ Core Commands:
   mobile serve [--bind IP:PORT]  Start the paired-phone gateway (default 127.0.0.1:17345)
                              Unavailable IP: wait/retry in 1–60s, without changing
                              the address. Ready only after bind; other errors fail.
-  open <url>                 Navigate to URL
+  open <url> [--timeout <ms>] Navigate to URL; --timeout sets the load wait (or set AGENT_BROWSER_DEFAULT_TIMEOUT)
                              Extension versions with "Mute new task tabs"
                              mute new task tabs by default.
   read [url]                 Fetch a URL (or the active tab) as agent-readable text

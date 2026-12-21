@@ -2792,6 +2792,36 @@ pub(crate) fn is_internal(cmd: &Value) -> bool {
     cmd.get("_internal").and_then(Value::as_bool) == Some(true)
 }
 
+/// Actions that may start work again on a session that ended (`done`,
+/// `close`, or closing its last tab).
+fn starts_new_work(action: &str) -> bool {
+    matches!(
+        action,
+        "navigate" | "launch" | "tab_new" | "tab_list" | "close" | "done"
+    )
+}
+
+/// The clear refusal for a command sent to a session that already ended,
+/// instead of racing the daemon that is exiting (`action_outcome_unknown`).
+/// `reason` is an optional recorded explanation (for example `close --all`).
+pub(crate) fn ended_session_refusal(
+    session: &str,
+    action: &str,
+    reason: Option<&str>,
+) -> Option<String> {
+    if starts_new_work(action) {
+        return None;
+    }
+    let why = match reason.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(reason) => format!(" ({reason})"),
+        None => String::new(),
+    };
+    Some(format!(
+        "session_ended: session '{session}' has ended{why}, so it has no tabs. Run \
+         `chrome-use open <url>` to start a new task."
+    ))
+}
+
 pub fn send_command(mut cmd: Value, session: &str) -> Result<Response, String> {
     // Ownership guard (issue #89, ego-lite handoff model): a session handed off
     // to the user with `session handoff` is off-limits to the agent until
@@ -2800,6 +2830,19 @@ pub fn send_command(mut cmd: Value, session: &str) -> Result<Response, String> {
     {
         let action = cmd.get("action").and_then(|a| a.as_str());
         crate::ownership::guard(session, crate::ownership::owner_of(session), action)?;
+    }
+    // After `done`, `close`, or closing the last tab, the daemon exits and the
+    // session has no tabs. Answer reads and actions clearly instead of letting
+    // them race the exiting daemon and come back as action_outcome_unknown.
+    if session_has_ended(session) {
+        let action = cmd.get("action").and_then(|a| a.as_str()).unwrap_or("");
+        if let Some(error) = ended_session_refusal(
+            session,
+            action,
+            crate::native::daemon::peek_reaped_marker(session).as_deref(),
+        ) {
+            return Err(error);
+        }
     }
 
     // ChooseBrowser guard, client side: every navigation this CLI sends —
@@ -4753,6 +4796,25 @@ mod tests {
         assert!(is_transient_error(
             "Failed to send: An existing connection was forcibly closed by the remote host. (os error 10054)"
         ));
+    }
+
+    #[test]
+    fn a_read_after_the_last_tab_closed_gets_a_clear_ended_session_error() {
+        let msg = super::ended_session_refusal("cu-life", "gettext", None)
+            .expect("an ended session refuses a read");
+        assert!(msg.contains("session_ended"), "{msg}");
+        assert!(msg.contains("has ended"), "{msg}");
+        assert!(msg.contains("chrome-use open"), "{msg}");
+        assert!(msg.contains("cu-life"), "{msg}");
+        assert!(msg.contains("no tabs"), "{msg}");
+        assert!(super::ended_session_refusal("cu-life", "navigate", None).is_none());
+        assert!(super::ended_session_refusal("cu-life", "launch", None).is_none());
+        assert!(super::ended_session_refusal("cu-life", "tab_new", None).is_none());
+        assert!(super::ended_session_refusal("cu-life", "tab_list", None).is_none());
+        assert!(super::ended_session_refusal("cu-life", "close", None).is_none());
+        let reason = super::ended_session_refusal("cu-life", "get", Some("closed by `close --all`"))
+            .expect("ended session");
+        assert!(reason.contains("closed by `close --all`"), "{reason}");
     }
 
     #[test]

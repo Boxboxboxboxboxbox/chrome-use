@@ -513,6 +513,31 @@ test('a timed-out capture stays isolated: no unhealthy mark, cleanup, or reset f
   settleCapture({ data: 'late' })
 })
 
+test('a timed-out screenshot aborts its pending capture once without resetting the tab', async () => {
+  const { createAttachmentHealth } = await import('./tab-command.js')
+  const { relayUnresolvedOperations } = await import('./relay-timeout.js')
+  const unresolvedBefore = relayUnresolvedOperations().count
+  const calls = []
+  let rejectCapture
+  const pending = new Promise((_resolve, reject) => { rejectCapture = reject })
+  const health = createAttachmentHealth()
+  const deps = {
+    health, commandTimeoutMs: 5,
+    sendCommand(_target, method) { calls.push(method); return method === 'Page.captureScreenshot' ? pending : Promise.resolve({ ok: true }) },
+    abortCapture(tabId) { calls.push(`abort:${tabId}`); rejectCapture(new Error('Detached while handling command')); return Promise.resolve(true) },
+    async detachDebugger() { calls.push('detach') }, detachTab() { calls.push('detachTab') }, async attachTab() { calls.push('attach') },
+  }
+  await assert.rejects(sendTabCommand(7, 'Page.captureScreenshot', {}, undefined, deps),
+    error => error.retryable === true && /retry is safe/i.test(error.message))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, ['Page.captureScreenshot', 'abort:7'])
+  assert.equal(health.isUnhealthy(7), false)
+  assert.equal(relayUnresolvedOperations().count, unresolvedBefore)
+  await sendTabCommand(7, 'Emulation.setDefaultBackgroundColorOverride', {}, undefined, deps)
+  await sendTabCommand(7, 'DOM.getDocument', {}, undefined, deps)
+  assert.deepEqual(calls, ['Page.captureScreenshot', 'abort:7', 'Emulation.setDefaultBackgroundColorOverride', 'DOM.getDocument'])
+})
+
 test('background reset on a detached target fails once without replacement recovery', async () => {
   const f = fixture(new Error('Debugger is not attached to the tab with id: 7.'))
   await assert.rejects(sendTabCommand(7, 'Emulation.setDefaultBackgroundColorOverride', {}, undefined, f.deps), /not attached/)

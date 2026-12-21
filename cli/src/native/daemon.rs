@@ -728,36 +728,57 @@ where
 
 // A command can succeed at 51s yet lose its client at 45s while making
 // sequential CDP calls. Only clients that opt in can consume blank keepalives.
-async fn with_keepalive<W, F>(
+// A client that goes away (socket EOF or a failed keepalive write) has its
+// running command dropped, so the next caller does not wait out a dead
+// client's timeout. Lines the client had pipelined are kept for the next loop.
+async fn run_for_client<R, W, F>(
+    reader: &mut R,
     writer: &mut W,
-    enabled: bool,
+    queued: &mut std::collections::VecDeque<String>,
+    keepalive: bool,
     period: std::time::Duration,
     command: F,
-) -> F::Output
+) -> Option<F::Output>
 where
+    R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
     F: std::future::Future,
 {
-    if !enabled {
-        return command.await;
-    }
+    tokio::pin!(command);
     let heartbeats = async {
-        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            ticks.tick().await;
-            if writer.write_all(b"\n").await.is_err() {
-                break;
+        if keepalive {
+            let mut ticks =
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                if writer.write_all(b"\n").await.is_err() {
+                    // The client closed its socket; the command is dropped below.
+                    return;
+                }
             }
+        } else {
+            std::future::pending::<()>().await
         }
     };
-    tokio::pin!(command);
-    tokio::select! {
-        result = &mut command => result,
-        _ = heartbeats => {
-            // Losing the client must not cancel a command halfway through its
-            // side effects. A blocked heartbeat write must not hold it up either.
-            command.await
+    tokio::pin!(heartbeats);
+    let mut incoming = String::new();
+    loop {
+        tokio::select! {
+            result = &mut command => return Some(result),
+            _ = &mut heartbeats => return None,
+            read = reader.read_line(&mut incoming) => {
+                match read {
+                    Ok(0) | Err(_) => return None,
+                    Ok(_) => {
+                        if incoming.trim().is_empty() {
+                            incoming.clear();
+                        } else {
+                            queued.push_back(std::mem::take(&mut incoming));
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -780,16 +801,26 @@ async fn handle_connection<S>(
     let (reader, mut writer) = tokio::io::split(stream);
     let mut buf_reader = BufReader::new(reader);
     let mut line = String::new();
+    let mut queued: std::collections::VecDeque<String> = std::collections::VecDeque::new();
 
     loop {
-        line.clear();
-        match buf_reader.read_line(&mut line).await {
-            Ok(0) => break,
-            Ok(_) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
+        if let Some(next) = queued.pop_front() {
+            line = next;
+        } else {
+            line.clear();
+            match buf_reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+        }
+        {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
 
                 if looks_like_http(trimmed) {
                     break;
@@ -878,12 +909,19 @@ async fn handle_connection<S>(
                                 outcome.close_after_final,
                             )
                         } else {
-                            (
-                                with_keepalive(&mut writer, keepalive, KEEPALIVE_PERIOD, operation)
-                                    .await,
-                                true,
-                                false,
+                            match run_for_client(
+                                &mut buf_reader,
+                                &mut writer,
+                                &mut queued,
+                                keepalive,
+                                KEEPALIVE_PERIOD,
+                                operation,
                             )
+                            .await
+                            {
+                                Some((response, timing)) => ((response, timing), true, false),
+                                None => break,
+                            }
                         };
                     #[cfg(not(all(
                         windows,
@@ -891,11 +929,19 @@ async fn handle_connection<S>(
                         feature = "windows-build-identity-prototype",
                         feature = "windows-tcp-owner-prototype"
                     )))]
-                    let ((mut response, timing), usable, close) = (
-                        with_keepalive(&mut writer, keepalive, KEEPALIVE_PERIOD, operation).await,
-                        true,
-                        false,
-                    );
+                    let ((mut response, timing), usable, close) = match run_for_client(
+                        &mut buf_reader,
+                        &mut writer,
+                        &mut queued,
+                        keepalive,
+                        KEEPALIVE_PERIOD,
+                        operation,
+                    )
+                    .await
+                    {
+                        Some((response, timing)) => ((response, timing), true, false),
+                        None => break,
+                    };
                     let ok = response.get("success").and_then(|v| v.as_bool()) == Some(true);
                     let action = cmd.get("action").and_then(|v| v.as_str()).unwrap_or("");
                     super::timing::log_command(&s.session_id, action, ok, &timing);
@@ -979,8 +1025,6 @@ async fn handle_connection<S>(
                     // as a fresh generic command on this socket.
                     break;
                 }
-            }
-            Err(_) => break,
         }
     }
 }
@@ -1149,10 +1193,15 @@ mod tests {
     }
 
     async fn slow_reply_output(enabled: bool) -> Vec<u8> {
-        use tokio::io::AsyncReadExt;
-        let (mut writer, mut reader) = tokio::io::duplex(128);
-        let reply = with_keepalive(
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, server) = tokio::io::duplex(128);
+        let (read, mut writer) = tokio::io::split(server);
+        let mut reader = tokio::io::BufReader::new(read);
+        let mut queued = std::collections::VecDeque::new();
+        let reply = run_for_client(
+            &mut reader,
             &mut writer,
+            &mut queued,
             enabled,
             std::time::Duration::from_millis(10),
             async {
@@ -1160,11 +1209,13 @@ mod tests {
                 b"{\"success\":true}\n"
             },
         )
-        .await;
+        .await
+        .expect("the client stays connected");
         writer.write_all(reply).await.unwrap();
         drop(writer);
+        drop(reader);
         let mut output = Vec::new();
-        reader.read_to_end(&mut output).await.unwrap();
+        client.read_to_end(&mut output).await.unwrap();
         output
     }
 
@@ -1184,30 +1235,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_keepalive_write_does_not_cancel_command() {
-        let (mut writer, reader) = tokio::io::duplex(1);
-        drop(reader);
+    async fn a_disconnected_client_cancels_its_running_command() {
+        use tokio::io::AsyncWriteExt;
+        let (mut client, server) = tokio::io::duplex(64);
+        let (read, mut writer) = tokio::io::split(server);
+        let mut reader = tokio::io::BufReader::new(read);
+        let mut queued = std::collections::VecDeque::new();
         let mut completed = 0;
-        with_keepalive(
-            &mut writer,
-            true,
-            std::time::Duration::from_millis(10),
-            async {
-                tokio::time::sleep(std::time::Duration::from_millis(55)).await;
-                completed += 1;
-            },
+        let client_task = tokio::spawn(async move {
+            client
+                .write_all(b"{\"id\":\"1\",\"action\":\"waitforfunction\"}\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(client);
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_for_client(
+                &mut reader,
+                &mut writer,
+                &mut queued,
+                true,
+                Duration::from_millis(10),
+                async {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    completed += 1;
+                },
+            ),
         )
-        .await;
-        assert_eq!(completed, 1);
+        .await
+        .expect("a killed client must be noticed without waiting for the command");
+        assert!(result.is_none(), "the cancelled command must not report a result");
+        assert_eq!(completed, 0);
+        client_task.await.unwrap();
+        assert_eq!(queued.len(), 1, "the pipelined command line is kept");
     }
 
     #[tokio::test]
     async fn blocked_keepalive_write_does_not_block_command() {
-        let (mut writer, _reader) = tokio::io::duplex(1);
+        let (_client, server) = tokio::io::duplex(1);
+        let (read, mut writer) = tokio::io::split(server);
+        let mut reader = tokio::io::BufReader::new(read);
+        let mut queued = std::collections::VecDeque::new();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            with_keepalive(
+            run_for_client(
+                &mut reader,
                 &mut writer,
+                &mut queued,
                 true,
                 std::time::Duration::from_millis(10),
                 async {
@@ -1218,7 +1294,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result, 42);
+        assert_eq!(result, Some(42));
     }
 
     #[tokio::test]
@@ -1322,14 +1398,21 @@ mod tests {
 
     #[tokio::test]
     async fn keepalive_first_tick_is_delayed() {
-        let mut output = Vec::new();
-        with_keepalive(
+        let (_client, server) = tokio::io::duplex(64);
+        let (read, _server_writer) = tokio::io::split(server);
+        let mut reader = tokio::io::BufReader::new(read);
+        let mut output: Vec<u8> = Vec::new();
+        let mut queued = std::collections::VecDeque::new();
+        let result = run_for_client(
+            &mut reader,
             &mut output,
+            &mut queued,
             true,
             std::time::Duration::from_millis(100),
             async { tokio::time::sleep(std::time::Duration::from_millis(20)).await },
         )
         .await;
+        assert!(result.is_some());
         assert!(output.is_empty());
     }
 

@@ -634,11 +634,14 @@ fn stamp_command_flags(result: &mut Value, flags: &Flags) {
     // Inject AGENT_BROWSER_DEFAULT_TIMEOUT into any wait-family command that
     // doesn't already carry an explicit timeout. Centralised here so that new
     // wait variants automatically inherit the default without per-variant wiring.
-    let is_wait = result
+    let action_name = result
         .get("action")
         .and_then(|a| a.as_str())
-        .is_some_and(|action| action.starts_with("wait"));
-    if is_wait {
+        .unwrap_or("");
+    let is_wait = action_name.starts_with("wait");
+    // `open`/`goto`/`navigate` wait for the page to load too: the default
+    // budget bounds that wait, and an explicit timeout overrides it.
+    if is_wait || action_name == "navigate" {
         if result.get("timeout").is_none() {
             if let Some(t) = flags.default_timeout {
                 result["timeout"] = json!(t);
@@ -912,6 +915,7 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
                         continue;
                     }
                     if *a == "--wait-until"
+                        || *a == "--timeout"
                         || *a == "--label"
                         || *a == "--tab-label"
                         || *a == "--tab"
@@ -997,6 +1001,25 @@ fn parse_command_inner(args: &[String], flags: &Flags) -> Result<Value, ParseErr
                     });
                 }
                 nav_cmd["waitUntil"] = json!(val);
+            }
+            // Per-command load-wait budget (milliseconds): overrides
+            // AGENT_BROWSER_DEFAULT_TIMEOUT and the 25s default for this open.
+            if let Some(i) = rest.iter().position(|a| *a == "--timeout") {
+                let val = rest.get(i + 1).ok_or(ParseError::MissingArguments {
+                    context: "open --timeout".to_string(),
+                    usage: "open <url> --timeout <ms>",
+                })?;
+                let ms: u64 = val.parse().map_err(|_| ParseError::InvalidValue {
+                    message: format!("Invalid --timeout value: {}", val),
+                    usage: "open <url> --timeout <ms>",
+                })?;
+                if ms == 0 {
+                    return Err(ParseError::InvalidValue {
+                        message: "--timeout must be greater than 0 ms".to_string(),
+                        usage: "open <url> --timeout <ms>",
+                    });
+                }
+                nav_cmd["timeout"] = json!(ms);
             }
             if let Some(ref headers_json) = flags.headers {
                 let headers =
@@ -10096,6 +10119,53 @@ mod tests {
     #[test]
     fn test_wait_no_default_timeout_omits_field() {
         let cmd = parse_command(&args("wait #element"), &default_flags()).unwrap();
+        assert!(cmd.get("timeout").is_none());
+    }
+
+    #[test]
+    fn test_open_inherits_default_timeout_and_accepts_timeout_flag() {
+        let flags = flags_with_default_timeout(3000);
+        let cmd = parse_command(
+            &args("open http://127.0.0.1:4714/slow?ms=20000"),
+            &flags,
+        )
+        .unwrap();
+        assert_eq!(cmd["action"], "navigate");
+        assert_eq!(cmd["url"], "http://127.0.0.1:4714/slow?ms=20000");
+        assert_eq!(cmd["timeout"], 3000);
+
+        let cmd = parse_command(
+            &args("open --timeout 4000 http://127.0.0.1:4714/slow"),
+            &flags,
+        )
+        .unwrap();
+        assert_eq!(cmd["url"], "http://127.0.0.1:4714/slow");
+        assert_eq!(cmd["timeout"], 4000);
+
+        let cmd = parse_command(
+            &args("open http://127.0.0.1:4714/slow --timeout 35000"),
+            &default_flags(),
+        )
+        .unwrap();
+        assert_eq!(cmd["timeout"], 35000);
+        assert_eq!(cmd["timeout_ms"], 45000);
+
+        assert!(parse_command(
+            &args("open http://127.0.0.1:4714/slow --timeout"),
+            &default_flags()
+        )
+        .is_err());
+        assert!(parse_command(
+            &args("open http://127.0.0.1:4714/slow --timeout soon"),
+            &default_flags()
+        )
+        .is_err());
+
+        let cmd = parse_command(
+            &args("open http://127.0.0.1:4714/slow"),
+            &default_flags(),
+        )
+        .unwrap();
         assert!(cmd.get("timeout").is_none());
     }
 

@@ -76,3 +76,19 @@ test('unknown metadata and nonboolean authority never request a restoration',asy
   await assert.rejects(prepareScreenshotWindow(7,'true',f.deps),/permission must be boolean/);
   assert.deepEqual(f.calls,[]);
 });
+
+test('an agent-owned minimized window is restored in the background automatically',async()=>{
+  const f=fixture();
+  const result=await prepareScreenshotWindow(7,false,f.deps,{owned:true});
+  assert.equal(result.restored,true);
+  assert.equal(result.automatic,true);
+  assert.equal(result.windowId,9);
+  assert.equal(result.state,'normal');
+  assert.deepEqual(f.calls.filter(c=>c[0]==='update'),[['update',9,{state:'normal',focused:false}]]);
+});
+
+test('a minimized window that is not agent-owned still needs explicit permission',async()=>{
+  const f=fixture();
+  await assert.rejects(prepareScreenshotWindow(7,false,f.deps,{owned:false}),/screenshot_window_minimized:.*no capture was sent/);
+  assert.equal(f.calls.some(c=>c[0]==='update'),false);
+});

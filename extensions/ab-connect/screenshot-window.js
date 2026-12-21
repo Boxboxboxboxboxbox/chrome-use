@@ -1,5 +1,5 @@
 // Window preparation uses browser metadata, never page script or tab activation.
-export async function prepareScreenshotWindow(tabId, allowRestore, deps) {
+export async function prepareScreenshotWindow(tabId, allowRestore, deps, { owned = false } = {}) {
   if (!Number.isInteger(tabId) || tabId < 0) throw new Error('screenshot_window_unverified: no bound tab');
   if (typeof allowRestore !== 'boolean') throw new Error('screenshot_window_unverified: restoration permission must be boolean');
   deps.guard();
@@ -22,7 +22,10 @@ export async function prepareScreenshotWindow(tabId, allowRestore, deps) {
     throw new Error('screenshot_window_unverified: window state is unknown');
   if (before.state !== 'minimized')
     return { platform: 'win', applicable: true, windowId, before: before.state, state: before.state, restored: false };
-  if (!allowRestore)
+  // An agent-owned tab's window may be restored in the background without
+  // the explicit --allow-window-restore permission. Any other window still
+  // needs that permission.
+  if (!allowRestore && !owned)
     throw new Error('screenshot_window_minimized: target window is minimized; no capture was sent. Restore it manually or use screenshot --allow-window-restore when authorized.');
   const current = await deps.getTab(tabId);
   deps.guard();
@@ -38,7 +41,7 @@ export async function prepareScreenshotWindow(tabId, allowRestore, deps) {
     deps.guard();
     if (after?.id !== windowId || after.state !== 'normal') throw new Error('normal window state was not observed');
     return { platform: 'win', applicable: true, windowId, before: 'minimized', state: 'normal',
-      restored: true, focused: typeof after.focused === 'boolean' ? after.focused : null };
+      restored: true, automatic: !allowRestore, focused: typeof after.focused === 'boolean' ? after.focused : null };
   } catch (error) {
     throw new Error(`action_outcome_unknown: restoration was requested for window ${windowId}; ${String(error?.message || error)}. Inspect the window before repeating the request.`);
   }
