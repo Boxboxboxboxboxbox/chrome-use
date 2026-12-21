@@ -1,4 +1,4 @@
-import { RELAY_COMMAND_TIMEOUT_MS, isRelayTimeoutError, isScriptEvaluation, relayCommandBudgetMs, withRelayTimeout } from './relay-timeout.js'
+import { RELAY_COMMAND_TIMEOUT_MS, isRelayTimeoutError, isScriptEvaluation, isScreenshotCapture, relayCommandBudgetMs, withRelayTimeout } from './relay-timeout.js'
 import { isDebuggerAccessDenied, debuggerAccessError } from './debugger-access.js'
 
 // Reads and domain subscriptions can be repeated after a transport failure.
@@ -26,9 +26,10 @@ export function retriesResetNow(method) {
 }
 
 // A relay timeout marks the attachment unhealthy, except for a page script that
-// was merely slow: its timeout says nothing about the debugger (#903).
+// was merely slow (#903) and a screenshot capture, whose shorter retryable
+// deadline fires on a busy relay: neither says the debugger attachment is bad.
 export function markTimedOut(health, tabId, method) {
-  if (!health || isScriptEvaluation(method)) return false
+  if (!health || isScriptEvaluation(method) || isScreenshotCapture(method)) return false
   health.mark(tabId)
   return true
 }
@@ -134,7 +135,10 @@ export async function sendTabCommand(tabId, method, params, childSessionId, deps
       deps.sendCommand(dbg, method, params),
       `chrome.debugger.sendCommand(${method})`,
       deps.commandTimeoutMs ?? relayCommandBudgetMs(method, params),
-      { payloadScaled: method === 'Input.insertText' && relayCommandBudgetMs(method, params) !== RELAY_COMMAND_TIMEOUT_MS },
+      {
+        payloadScaled: method === 'Input.insertText' && relayCommandBudgetMs(method, params) !== RELAY_COMMAND_TIMEOUT_MS,
+        retryable: isScreenshotCapture(method),
+      },
     )
   } catch (e) {
     if (isRelayTimeoutError(e)) {
@@ -170,7 +174,10 @@ export async function sendTabCommand(tabId, method, params, childSessionId, deps
         deps.sendCommand({ tabId: recoveredTabId }, method, params),
         `chrome.debugger.sendCommand(${method}) retry`,
         deps.commandTimeoutMs ?? relayCommandBudgetMs(method, params),
-        { payloadScaled: method === 'Input.insertText' && relayCommandBudgetMs(method, params) !== RELAY_COMMAND_TIMEOUT_MS },
+        {
+          payloadScaled: method === 'Input.insertText' && relayCommandBudgetMs(method, params) !== RELAY_COMMAND_TIMEOUT_MS,
+          retryable: isScreenshotCapture(method),
+        },
       )
     } catch (retryError) {
       if (isRelayTimeoutError(retryError)) markTimedOut(deps.health, recoveredTabId, method)

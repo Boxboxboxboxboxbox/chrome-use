@@ -3522,7 +3522,7 @@ pub(crate) fn xpath_miss_hint(selector: &str) -> Option<String> {
     )
 }
 
-fn build_find_element_js(selector: &str) -> String {
+pub(crate) fn build_find_element_js(selector: &str) -> String {
     if let Some(xpath) = xpath_of(selector) {
         return format!(
             "document.evaluate({}, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue",
@@ -3543,7 +3543,23 @@ fn build_find_element_js(selector: &str) -> String {
     format!(
         r#"(() => {{
   const sel = {sel};
-  const css = {force_text} ? null : (() => {{ try {{ return document.querySelector(sel); }} catch (_e) {{ return null; }} }})();
+  // A CSS selector also matches inside open shadow roots: document.querySelector
+  // cannot see them, so walk shadowRoots breadth-first. An invalid selector
+  // throws on document.querySelector and falls through to text matching as before.
+  const deep = (root) => {{
+    const hit = root.querySelector(sel);
+    if (hit) return hit;
+    const all = root.querySelectorAll('*');
+    for (let i = 0; i < all.length; i++) {{
+      if (all[i].shadowRoot) {{ const inner = deep(all[i].shadowRoot); if (inner) return inner; }}
+    }}
+    return null;
+  }};
+  let css = null, invalid = false;
+  if (!{force_text}) {{
+    try {{ css = document.querySelector(sel); }} catch (_e) {{ invalid = true; }}
+    if (!css && !invalid) {{ try {{ css = deep(document); }} catch (_e) {{}} }}
+  }}
   if (css) return css;
   const norm = s => (s == null ? '' : String(s)).replace(/\s+/g, ' ').trim();
   const w = norm({want}); if (!w) return null;
@@ -4435,6 +4451,51 @@ pub async fn get_pierced_text(client: &CdpClient, session_id: &str) -> Result<St
         collect_dom_text(root, false, &mut out);
     }
     Ok(out)
+}
+
+/// Text inside CLOSED shadow roots, read from a `DOM.getDocument(pierce:true)`
+/// tree (JS cannot reach those roots). Open roots are handled by the visibility
+/// scan; only closed roots are collected here so text is not duplicated.
+pub(crate) fn closed_shadow_texts(root: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_closed_shadow_texts(root, &mut out);
+    out
+}
+
+fn collect_closed_shadow_texts(node: &Value, out: &mut Vec<String>) {
+    for child in node.get("children").and_then(Value::as_array).into_iter().flatten() {
+        collect_closed_shadow_texts(child, out);
+    }
+    for sr in node.get("shadowRoots").and_then(Value::as_array).into_iter().flatten() {
+        if sr.get("shadowRootType").and_then(Value::as_str) == Some("closed") {
+            let mut text = String::new();
+            collect_dom_text(sr, false, &mut text);
+            let text = text.trim().to_string();
+            if !text.is_empty() {
+                out.push(text);
+            }
+        } else {
+            collect_closed_shadow_texts(sr, out);
+        }
+    }
+    if let Some(doc) = node.get("contentDocument") {
+        collect_closed_shadow_texts(doc, out);
+    }
+}
+
+/// Closed-shadow-root text for the active page, via the pierced DOM tree.
+pub(crate) async fn closed_shadow_texts_via_cdp(
+    client: &CdpClient,
+    session_id: &str,
+) -> Result<Vec<String>, String> {
+    let doc = client
+        .send_command(
+            "DOM.getDocument",
+            Some(serde_json::json!({ "depth": -1, "pierce": true })),
+            Some(session_id),
+        )
+        .await?;
+    Ok(doc.get("root").map(closed_shadow_texts).unwrap_or_default())
 }
 
 /// Why an action that ran left the tree unchanged (issue #274).
@@ -6205,8 +6266,9 @@ mod tests {
         assert!(js.contains("textOf"));
         // `text=` forces the text path (skips CSS).
         let forced = build_find_element_js("text=Buy now");
-        assert!(forced.contains("true ? null")); // force_text => css skipped
-                                                 // xpath is unchanged.
+        // force_text => the CSS lookup (and its shadow-root walk) is skipped.
+        assert!(forced.contains("if (!true)"));
+        // xpath is unchanged.
         let xp = build_find_element_js("xpath=//button");
         assert!(xp.contains("document.evaluate"));
         assert!(!xp.contains("interactive"));
@@ -6491,3 +6553,47 @@ mod click_frame_tests;
 #[cfg(test)]
 #[path = "click_tooltip_tests.rs"]
 mod click_tooltip_tests;
+
+#[cfg(test)]
+mod hard_case_element_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn closed_shadow_text_is_collected_from_a_pierced_dom() {
+        let dom = json!({
+            "nodeType": 9, "nodeName": "#document",
+            "children": [{
+                "nodeType": 1, "nodeName": "HTML",
+                "children": [{"nodeType": 1, "nodeName": "BODY", "children": [{
+                    "nodeType": 1, "nodeName": "DIV", "children": [{
+                        "nodeType": 1, "nodeName": "X-CLOSED-WIDGET",
+                        "shadowRoots": [{
+                            "nodeType": 11, "nodeName": "#shadow-root", "shadowRootType": "closed",
+                            "children": [{"nodeType": 1, "nodeName": "P", "children": [
+                                {"nodeType": 3, "nodeValue": "CLOSED-SHADOW-BODY-MARKER"}
+                            ]}]
+                        }]
+                    }]
+                }]}]
+            }]
+        });
+        let texts = closed_shadow_texts(&dom);
+        assert_eq!(texts, vec!["CLOSED-SHADOW-BODY-MARKER".to_string()]);
+    }
+
+    #[test]
+    fn closed_shadow_walk_ignores_open_shadow_roots() {
+        let dom = json!({
+            "nodeType": 9, "nodeName": "#document",
+            "children": [{
+                "nodeType": 1, "nodeName": "X-OPEN-WIDGET",
+                "shadowRoots": [{
+                    "nodeType": 11, "nodeName": "#shadow-root", "shadowRootType": "open",
+                    "children": [{"nodeType": 3, "nodeValue": "OPEN-SHADOW-BODY-MARKER"}]
+                }]
+            }]
+        });
+        assert!(closed_shadow_texts(&dom).is_empty());
+    }
+}

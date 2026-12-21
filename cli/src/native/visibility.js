@@ -25,6 +25,9 @@ function (mode) {
   var docW = Math.max(se ? se.scrollWidth : 0, vw);
   var docH = Math.max(se ? se.scrollHeight : 0, vh);
   var out = [], why = [];
+  // Open shadow roots are invisible to outerHTML, so html mode scans each one
+  // separately and returns its visible innerHTML in `shadows`.
+  var shadows = [], droppedShadow = 0, charsShadow = 0, unmatchedShadow = 0;
   var budget = 60000, truncated = false;
   var bgMemo = new Map(), mediaMemo = new Map();
 
@@ -174,8 +177,23 @@ function (mode) {
     var nextFixed = holdsFixed(cs) ? next : fixedClip;
     for (var c = el.firstElementChild; c; c = c.nextElementSibling) walk(c, next, nextFixed);
     // Open shadow roots reach the AX tree but not innerText/outerHTML.
-    if (mode === 'ax' && el.shadowRoot) {
-      for (var s = el.shadowRoot.firstElementChild; s; s = s.nextElementSibling) walk(s, next, nextFixed);
+    if ((mode === 'ax' || mode === 'html') && el.shadowRoot) {
+      if (mode === 'html') {
+        var before = out.length;
+        for (var s = el.shadowRoot.firstElementChild; s; s = s.nextElementSibling) walk(s, next, nextFixed);
+        var pieces = out.slice(before).map(function (n) {
+          return n.nodeType === 3 ? escapeText(n.nodeValue || '') : (n.outerHTML || '');
+        });
+        out.length = before;
+        why.length = before;
+        var sres = cut(el.shadowRoot.innerHTML || '', pieces);
+        shadows.push(sres.value);
+        droppedShadow += sres.dropped;
+        charsShadow += sres.chars;
+        unmatchedShadow += sres.unmatched;
+      } else {
+        for (var s = el.shadowRoot.firstElementChild; s; s = s.nextElementSibling) walk(s, next, nextFixed);
+      }
     }
   }
 
@@ -222,7 +240,11 @@ function (mode) {
     var hres = cut(page, out.map(function (n) {
       return n.nodeType === 3 ? escapeText(n.nodeValue || '') : (n.outerHTML || '');
     }));
-    return { html: hres.value, dropped: hres.dropped, chars: hres.chars, unmatched: hres.unmatched, truncated: truncated };
+    return {
+      html: hres.value, shadows: shadows,
+      dropped: hres.dropped + droppedShadow, chars: hres.chars + charsShadow,
+      unmatched: hres.unmatched + unmatchedShadow, truncated: truncated,
+    };
   }
   return { items: why.map(function (w, i) { return { why: w, chars: textOf(out[i]).length }; }), nodes: out, truncated: truncated };
 }

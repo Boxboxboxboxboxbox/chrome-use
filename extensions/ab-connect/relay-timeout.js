@@ -8,11 +8,12 @@ export const RELAY_TIMEOUT_ERROR_NAME = 'RelayTimeoutError'
 // does not dispatch it twice.
 export const INPUT_COMMAND_TIMEOUT_MS = 25000
 
-// Native captures after viewport/DPR changes have completed in 12–24s while
-// page JavaScript remained responsive. Let that one capture finish instead of
-// reporting failure at 8s and leaving it in flight. Keep a bounded deadline
-// below the CLI's 30s CDP budget; this does not retry or activate the tab.
-export const SCREENSHOT_COMMAND_TIMEOUT_MS = 25000
+// A screenshot must fail fast on a busy relay instead of holding a pending
+// capture for most of the CLI's 30s budget. 10s still lets a slow capture
+// finish (past the 8s ordinary deadline) and stays well below the CLI budget.
+// A capture timeout is retryable and does not mark the attachment unhealthy:
+// the relay, not the debugger attachment, was busy. It never replays the capture.
+export const SCREENSHOT_COMMAND_TIMEOUT_MS = 10000
 
 const INPUT_COMMANDS = new Set([
   'Input.dispatchMouseEvent',
@@ -65,6 +66,13 @@ const SCRIPT_EVALUATION_COMMANDS = new Set([
 
 export function isScriptEvaluation(method) {
   return SCRIPT_EVALUATION_COMMANDS.has(method)
+}
+
+// Screenshot capture gets its own shorter, retryable deadline. A timed-out
+// capture is isolated: it neither marks the attachment unhealthy nor triggers
+// a detach/attach reset, so a late capture cannot collide with later commands.
+export function isScreenshotCapture(method) {
+  return method === 'Page.captureScreenshot'
 }
 
 /**
@@ -149,7 +157,7 @@ export async function withRelayTimeout(
   operation,
   label,
   timeoutMs = RELAY_COMMAND_TIMEOUT_MS,
-  { payloadScaled = false } = {},
+  { payloadScaled = false, retryable = false } = {},
 ) {
   const id = nextCommandId++
   inFlight.set(id, { label, startedAt: Date.now() })
@@ -185,12 +193,15 @@ export async function withRelayTimeout(
                     'The insert was NOT cancelled - nothing can cancel a dispatched CDP ' +
                     'command - so the page may keep working on it for minutes; let the tab go ' +
                     'quiet and re-read the field before sending anything else. '
-                  : 'The Chrome debugger stopped responding; restart the session and retry. ') +
+                  : retryable
+                    ? 'The screenshot did not finish before its shorter deadline on a busy relay; nothing was returned to the caller and retry is safe. '
+                    : 'The Chrome debugger stopped responding; restart the session and retry. ') +
                 `[diag in-flight=${diag.inFlight} oldest-in-flight=${diag.oldestInFlightMs}ms ` +
                 `worker-age=${diag.workerAgeMs}ms]`,
             )
             error.name = RELAY_TIMEOUT_ERROR_NAME
             error.relayDiagnostics = diag
+            if (retryable) error.retryable = true
             reject(error)
           },
           timeoutMs,

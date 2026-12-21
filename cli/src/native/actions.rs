@@ -7065,17 +7065,36 @@ async fn read_active_html(
     active_url: &str,
     include_hidden: bool,
 ) -> Result<(String, String, Option<super::visibility::HiddenStats>), String> {
-    let visible = match state.browser.as_ref() {
+    let mgr = state.browser.as_ref();
+    // Chrome's PDF viewer has no HTML text. Refuse clearly instead of waiting
+    // for a rendered page and reporting an empty read.
+    if let Some(mgr) = mgr {
+        if let Ok(probe) = mgr.evaluate(ACTIVE_PDF_PROBE_JS, None).await {
+            if super::browser::is_pdf_viewer_probe(&probe) {
+                return Err(PDF_ACTIVE_READ_ERROR.to_string());
+            }
+        }
+    }
+    let mut shadows: Vec<String> = Vec::new();
+    let visible = match mgr {
         Some(mgr) if !include_hidden => {
             let session_id = mgr.active_session_id()?.to_string();
             // A scan that fails is reported, never turned into a refusal or
             // an empty page: the page is read unfiltered and the note says so.
-            Some(super::visibility::visible_html(&mgr.client, &session_id).await)
+            Some(
+                match super::visibility::visible_html(&mgr.client, &session_id).await {
+                    Ok((html, found, stats)) => {
+                        shadows = found;
+                        Ok((html, stats))
+                    }
+                    Err(error) => Err(error),
+                },
+            )
         }
         _ => None,
     };
     let failed = matches!(visible, Some(Err(_)));
-    Ok(match visible {
+    let (origin, mut html, mut stats) = match visible {
         Some(Ok((html, stats))) => (active_url.to_string(), html, Some(stats)),
         Some(Err(_)) | None => {
             let content_data = handle_content(state).await?;
@@ -7096,7 +7115,130 @@ async fn read_active_html(
                 failed.then(super::visibility::HiddenStats::failed),
             )
         }
-    })
+    };
+    if let Some(mgr) = mgr {
+        // Closed shadow roots and iframes need CDP (JS cannot reach a closed
+        // root; outerHTML has no shadow trees and no iframe documents).
+        let closed_probe = html_has_custom_element_tag(&html);
+        append_shadow_html(&mut html, &shadows);
+        if let Ok(session_id) = mgr.active_session_id() {
+            // DOM.getDocument(pierce:true) is costly on a big page, so only
+            // pay for it when the markup shows a custom element (the usual
+            // shadow host). Open roots were already handled by the scan.
+            if closed_probe {
+                if let Ok(texts) =
+                    super::element::closed_shadow_texts_via_cdp(&mgr.client, &session_id).await
+                {
+                    append_closed_shadow_text(&mut html, &texts);
+                }
+            }
+            let frames = if include_hidden {
+                super::element::collect_all_frames_text(
+                    &mgr.client,
+                    &session_id,
+                    &state.iframe_sessions,
+                )
+                .await
+            } else {
+                super::element::collect_all_frames_visible_text(
+                    &mgr.client,
+                    &session_id,
+                    &state.iframe_sessions,
+                )
+                .await
+            };
+            if let Ok(frames) = frames {
+                for frame in frames.iter().filter(|frame| frame.kind != "top") {
+                    let text = frame.text.trim();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    append_frame_text_html(&mut html, &frame.kind, &frame.url, text);
+                    if !include_hidden {
+                        if let Some(stats) = stats.as_mut() {
+                            stats.add(frame.hidden);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((origin, html, stats))
+}
+
+const ACTIVE_PDF_PROBE_JS: &str = r#"(() => { const e = document.querySelector('embed[type="application/pdf"]'); return { contentType: document.contentType || '', pdfEmbed: e ? (e.getAttribute('type') || 'application/pdf') : '' }; })()"#;
+const PDF_ACTIVE_READ_ERROR: &str = "pdf_unsupported: the active tab is showing a PDF in Chrome's PDF \
+viewer, which has no HTML text to read. chrome-use does not extract PDF text yet. Download the \
+PDF and use a PDF text extractor, or open an HTML version of the document.";
+
+fn html_escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn html_escape_attr(s: &str) -> String {
+    html_escape_text(s).replace('"', "&quot;")
+}
+
+/// Append a child frame's visible text to the top document's HTML as an
+/// explicit section. The read pipeline converts HTML to text, so frames,
+/// open shadow roots and closed shadow roots all read as page text.
+fn append_frame_text_html(html: &mut String, kind: &str, url: &str, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    html.push_str(&format!(
+        "\n<section data-chrome-use-frame=\"{}\" data-url=\"{}\"><pre>{}</pre></section>",
+        html_escape_attr(kind),
+        html_escape_attr(url),
+        html_escape_text(text)
+    ));
+}
+
+/// Open shadow roots' visible innerHTML, from the visibility scan.
+fn append_shadow_html(html: &mut String, shadows: &[String]) {
+    for piece in shadows {
+        if piece.trim().is_empty() {
+            continue;
+        }
+        html.push_str("\n<section data-chrome-use-shadow-root=\"open\">");
+        html.push_str(piece);
+        html.push_str("</section>");
+    }
+}
+
+/// Text of closed shadow roots, escaped as text (it has no usable markup).
+fn append_closed_shadow_text(html: &mut String, texts: &[String]) {
+    for text in texts {
+        if text.trim().is_empty() {
+            continue;
+        }
+        html.push_str("\n<section data-chrome-use-shadow-root=\"closed\"><pre>");
+        html.push_str(&html_escape_text(text));
+        html.push_str("</pre></section>");
+    }
+}
+
+/// Whether the HTML contains an element tag with a hyphen (`<my-widget>`), the
+/// customary shadow host and the gate for the costlier pierced-DOM read.
+fn html_has_custom_element_tag(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    let mut at = 0;
+    while let Some(rel) = html[at..].find('<') {
+        let start = at + rel + 1;
+        let mut end = start;
+        while end < bytes.len()
+            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-' || bytes[end] == b':' || bytes[end] == b'_')
+        {
+            end += 1;
+        }
+        if end > start && html[start..end].contains('-') {
+            return true;
+        }
+        at = start.max(at + rel + 1);
+    }
+    false
 }
 
 fn handle_cdp_url(state: &DaemonState) -> Result<Value, String> {
@@ -13668,6 +13810,11 @@ async fn handle_wait(cmd: &Value, state: &mut DaemonState) -> Result<Value, Stri
 async fn handle_gettext(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
     let mgr = state.browser.as_ref().ok_or("Browser not launched")?;
     let session_id = mgr.active_session_id()?.to_string();
+    // A blocked renderer (window.print() preview, native dialog) never answers
+    // Runtime.evaluate: say so instead of hanging until the caller's timeout.
+    if let Some(note) = super::browser::renderer_blocked_note(&mgr.client, &session_id).await {
+        return Err(note);
+    }
     // Text a person can't see is left out unless `--include-hidden` (#781).
     // `--pierce` reads the CDP DOM tree, which has no styles, so it is never
     // filtered (and says so).
@@ -20428,6 +20575,17 @@ async fn handle_dialog(cmd: &Value, state: &mut DaemonState) -> Result<Value, St
                         json!(super::native_dialog::unverified_blocking_note());
                 }
                 super::native_dialog::DetectStatus::None => {}
+            }
+            // A print preview (window.print()) or another blocked renderer is
+            // invisible to pending_dialog; probe the renderer and report it.
+            if let Ok(session_id) = mgr.active_session_id() {
+                if let Some(note) =
+                    super::browser::renderer_blocked_note(&mgr.client, &session_id).await
+                {
+                    obj["rendererBlocked"] = json!(true);
+                    obj["printPreview"] = json!(note.starts_with("print_preview:"));
+                    obj["warning"] = json!(note);
+                }
             }
         }
         return Ok(obj);
@@ -28769,8 +28927,13 @@ async fn site_gate_kind(
     let (refs, frames) = context
         .map(|tab| (&tab.ref_map, &tab.iframe_sessions))
         .unwrap_or((&state.ref_map, &state.iframe_sessions));
+    // A ref that is not in the map cannot be classified: let the action report
+    // the missing target by name instead of failing as a site-policy error.
     let entry = match ref_id.as_deref() {
-        Some(id) => Some(refs.get(id).ok_or_else(unavailable)?),
+        Some(id) => match refs.get(id) {
+            Some(entry) => Some(entry),
+            None => return Ok(None),
+        },
         None => None,
     };
     // A kept ref remains a non-retryable precondition refusal even when
@@ -28823,11 +28986,33 @@ async fn site_gate_kind(
                         )
                         .await
                         .map_err(|_| unavailable())?;
-                    let id = found["nodeId"]
-                        .as_i64()
-                        .filter(|id| *id > 0)
-                        .ok_or_else(unavailable)?;
-                    json!({"nodeId":id})
+                    match found["nodeId"].as_i64().filter(|id| *id > 0) {
+                        Some(id) => json!({"nodeId":id}),
+                        None => {
+                            // DOM.querySelector cannot see open shadow roots.
+                            // Resolve the selector as fill/click do (deep query)
+                            // and classify the real element; a selector that
+                            // matches nothing is left for the action to report
+                            // as "Element not found".
+                            let object = mgr
+                                .client
+                                .send_command(
+                                    "Runtime.evaluate",
+                                    Some(json!({
+                                        "expression": super::element::build_find_element_js(selector),
+                                        "returnByValue": false,
+                                        "awaitPromise": false,
+                                    })),
+                                    Some(effective_session),
+                                )
+                                .await
+                                .map_err(|_| unavailable())?;
+                            match object["result"]["objectId"].as_str() {
+                                Some(object_id) => json!({"objectId": object_id}),
+                                None => return Ok(None),
+                            }
+                        }
+                    }
                 }
             };
             let described = mgr
@@ -34343,5 +34528,67 @@ mod hidden_ref_tests {
         assert_eq!(hidden_ref_refusal("click", "#save", &map), None);
         assert_eq!(hidden_ref_refusal("hover", "@e1", &map), None);
         assert_eq!(hidden_ref_refusal("click", "@e99", &map), None);
+    }
+}
+
+#[cfg(test)]
+mod hard_case_read_tests {
+    use super::*;
+
+    #[test]
+    fn pdf_viewer_probe_is_recognized() {
+        assert!(crate::native::browser::is_pdf_viewer_probe(
+            &json!({"contentType":"application/pdf","pdfEmbed":""})
+        ));
+        assert!(crate::native::browser::is_pdf_viewer_probe(
+            &json!({"contentType":"text/html","pdfEmbed":"application/pdf"})
+        ));
+        assert!(!crate::native::browser::is_pdf_viewer_probe(
+            &json!({"contentType":"text/html","pdfEmbed":""})
+        ));
+        assert!(!crate::native::browser::is_pdf_viewer_probe(&Value::Null));
+    }
+
+    #[test]
+    fn frame_text_is_appended_as_escaped_html_sections() {
+        let mut html = String::from("<html><body><p>TOP-MARKER</p></body></html>");
+        append_frame_text_html(
+            &mut html,
+            "inline",
+            "http://127.0.0.1:4711/frame",
+            "SAME-FRAME-MARKER <b>x</b>",
+        );
+        append_frame_text_html(&mut html, "inline", "http://127.0.0.1:4711/empty", "   ");
+        append_frame_text_html(
+            &mut html,
+            "oopif",
+            "http://127.0.0.1:4711/child",
+            "CROSS-FRAME-MARKER",
+        );
+        assert!(
+            html.starts_with("<html><body><p>TOP-MARKER</p></body></html>"),
+            "{html}"
+        );
+        assert!(html.contains("SAME-FRAME-MARKER &lt;b&gt;x&lt;/b&gt;"), "{html}");
+        assert!(html.contains("CROSS-FRAME-MARKER"), "{html}");
+        assert_eq!(html.matches("SAME-FRAME-MARKER").count(), 1);
+        assert!(!html.contains("empty"), "empty frame text must add nothing");
+    }
+
+    #[test]
+    fn read_html_gets_shadow_and_frame_sections() {
+        let mut html = String::from("<html><body><p>TOP</p></body></html>");
+        append_shadow_html(&mut html, &["<p>OPEN-SHADOW-BODY-MARKER</p>".to_string()]);
+        append_closed_shadow_text(&mut html, &["CLOSED-SHADOW-BODY-MARKER".to_string()]);
+        assert!(html.contains("OPEN-SHADOW-BODY-MARKER"), "{html}");
+        assert!(html.contains("CLOSED-SHADOW-BODY-MARKER"), "{html}");
+        assert!(html.starts_with("<html><body><p>TOP</p></body></html>"), "{html}");
+    }
+
+    #[test]
+    fn blocked_renderer_note_is_available_to_actions() {
+        let targets = json!({"targetInfos":[{"type":"page","url":"chrome://print/"}]});
+        let note = crate::native::browser::blocked_renderer_note(true, &targets).expect("blocked");
+        assert!(note.contains("print preview"), "{note}");
     }
 }

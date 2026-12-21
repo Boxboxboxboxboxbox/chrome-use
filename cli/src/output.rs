@@ -33,6 +33,40 @@ impl OutputOptions {
     }
 }
 
+/// Apply `--max-output` to a JSON reply's page body: the `content` of a
+/// `read` or the `snapshot` tree of a `snapshot`. Sets `truncated: true` and a
+/// `truncatedNote` (like the MCP `maxChars` path) so the caller knows the
+/// output was cut. Other actions and replies that fit are left alone.
+fn cap_json_output(value: &mut serde_json::Value, action: Option<&str>, max: Option<usize>) {
+    let Some(limit) = max else {
+        return;
+    };
+    let key = match action {
+        Some("read") => "content",
+        Some("snapshot") => "snapshot",
+        _ => return,
+    };
+    let Some(data) = value.get_mut("data").and_then(|data| data.as_object_mut()) else {
+        return;
+    };
+    let Some(text) = data.get(key).and_then(|v| v.as_str()) else {
+        return;
+    };
+    let total = text.chars().count();
+    if total <= limit {
+        return;
+    }
+    let kept: String = text.chars().take(limit).collect();
+    data.insert(key.to_string(), serde_json::Value::String(kept));
+    data.insert("truncated".to_string(), serde_json::Value::Bool(true));
+    data.insert(
+        "truncatedNote".to_string(),
+        serde_json::Value::String(format!(
+            "Output cut to {limit} of {total} characters by --max-output. Raise --max-output or narrow the request to see the rest."
+        )),
+    );
+}
+
 fn truncate_if_needed(content: &str, max: Option<usize>) -> String {
     let Some(limit) = max else {
         return content.to_string();
@@ -648,8 +682,11 @@ pub(crate) fn print_handled_dialogs(data: &serde_json::Value, opts: &OutputOptio
 
 fn print_response_body(resp: &Response, action: Option<&str>, opts: &OutputOptions) {
     if opts.json {
+        // `--max-output` applies to JSON too: cut the page body of read and
+        // snapshot, set `truncated` and add a note (the MCP maxChars shape).
+        let mut json_val = serde_json::to_value(resp).unwrap_or_default();
+        cap_json_output(&mut json_val, action, opts.max_output);
         if opts.content_boundaries {
-            let mut json_val = serde_json::to_value(resp).unwrap_or_default();
             if let Some(obj) = json_val.as_object_mut() {
                 let nonce = get_boundary_nonce();
                 let origin = obj
@@ -666,10 +703,8 @@ fn print_response_body(resp: &Response, action: Option<&str>, opts: &OutputOptio
                     }),
                 );
             }
-            println!("{}", serde_json::to_string(&json_val).unwrap_or_default());
-        } else {
-            println!("{}", serde_json::to_string(resp).unwrap_or_default());
         }
+        println!("{}", serde_json::to_string(&json_val).unwrap_or_default());
         // JSON mode includes the warning field in the JSON payload already
         return;
     }
@@ -8792,5 +8827,43 @@ mod bwu_confirmation_tests {
                 assert!(text.contains("Complete verification."), "{text}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hard_case_max_output_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_read_and_snapshot_respect_max_output() {
+        let mut read = json!({"success":true,"data":{"content":"x".repeat(1000),"truncated":false}});
+        cap_json_output(&mut read, Some("read"), Some(100));
+        let data = &read["data"];
+        assert_eq!(data["content"].as_str().unwrap().chars().count(), 100);
+        assert_eq!(data["truncated"], true);
+        let note = data["truncatedNote"].as_str().unwrap();
+        assert!(note.contains("100 of 1000"), "{note}");
+        assert!(note.contains("--max-output"), "{note}");
+
+        let mut snap = json!({"success":true,"data":{"snapshot":"- row\n".repeat(300),"truncated":false}});
+        cap_json_output(&mut snap, Some("snapshot"), Some(120));
+        let data = &snap["data"];
+        assert!(data["snapshot"].as_str().unwrap().chars().count() <= 120);
+        assert_eq!(data["truncated"], true);
+        assert!(data["truncatedNote"]
+            .as_str()
+            .unwrap()
+            .contains("--max-output"));
+
+        let mut other = json!({"data":{"content":"x".repeat(1000),"truncated":false}});
+        let before = other.clone();
+        cap_json_output(&mut other, Some("get_text"), Some(10));
+        assert_eq!(other, before);
+
+        let mut fits = json!({"data":{"content":"hi","truncated":false}});
+        let before = fits.clone();
+        cap_json_output(&mut fits, Some("read"), Some(100));
+        assert_eq!(fits, before);
     }
 }

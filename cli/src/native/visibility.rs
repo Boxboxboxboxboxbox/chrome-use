@@ -138,11 +138,13 @@ pub(crate) fn body_text_expression() -> String {
     )
 }
 
-/// The page's `outerHTML` with hidden elements cut out, for `read`.
+/// The page's `outerHTML` with hidden elements cut out, for `read`. Also
+/// returns the visible `innerHTML` of each open shadow root on the page:
+/// `outerHTML` does not contain shadow trees.
 pub(crate) async fn visible_html(
     client: &CdpClient,
     session_id: &str,
-) -> Result<(String, HiddenStats), String> {
+) -> Result<(String, Vec<String>, HiddenStats), String> {
     let expression = format!("({SCAN_FN}).call(document.documentElement,'html')");
     let reply = client
         .send_command(
@@ -164,7 +166,16 @@ pub(crate) async fn visible_html(
         .and_then(Value::as_str)
         .ok_or("hidden-text scan returned no HTML")?
         .to_string();
-    Ok((html, HiddenStats::from_scan(value)))
+    let shadows: Vec<String> = value
+        .get("shadows")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((html, shadows, HiddenStats::from_scan(value)))
 }
 
 /// Hidden nodes for `snapshot`: every backendNodeId at or under a hidden
@@ -465,5 +476,17 @@ mod tests {
         let expr = body_text_expression();
         assert!(expr.contains(".call(b,'text')"));
         assert!(expr.starts_with("(function(){"));
+    }
+
+    #[test]
+    fn html_scan_walks_open_shadow_roots_and_reports_their_markup() {
+        assert!(
+            SCAN_FN.contains("(mode === 'ax' || mode === 'html') && el.shadowRoot"),
+            "visibility.js must walk open shadow roots for html mode"
+        );
+        assert!(
+            SCAN_FN.contains("shadows"),
+            "html scan must report shadow-root markup for read"
+        );
     }
 }

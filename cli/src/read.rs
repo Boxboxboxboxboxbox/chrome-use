@@ -469,6 +469,11 @@ fn content_from_fetch(
         Ok(("text", fetch.body.clone()))
     } else if content_type_lower == "text/html" || content_type_lower == "application/xhtml+xml" {
         Ok(("html-fallback", html_to_markdownish(&fetch.body)))
+    } else if content_type_lower == "application/pdf" {
+        Err("read fetched a PDF (application/pdf), not readable text; chrome-use does not extract \
+             PDF text yet. Open an HTML version of the document, or pass --raw to return the raw \
+             PDF bytes."
+            .to_string())
     } else {
         Ok(("raw", fetch.body.clone()))
     }
@@ -1693,7 +1698,9 @@ fn html_to_markdownish(html: &str) -> String {
 
 fn strip_ignored_html_blocks(html: &str) -> String {
     let mut remaining = strip_html_comments(html);
-    for tag in ["script", "style", "noscript", "svg", "head"] {
+    // SVG is kept: `<text>` labels (charts, diagrams) are real page text.
+    // Markup-only SVG children (paths, circles) collapse to nothing below.
+    for tag in ["script", "style", "noscript", "head"] {
         remaining = strip_tag_block(&remaining, tag);
     }
     remaining
@@ -3029,5 +3036,40 @@ Inline [Authentication](/inline-auth) should not become a TOC item.
     fn an_empty_static_page_is_just_empty() {
         let html = "<html><body></body></html>";
         assert!(app_shell_verdict(html, "").is_none());
+    }
+}
+
+#[cfg(test)]
+mod hard_case_read_tests {
+    use super::*;
+
+    #[test]
+    fn html_to_markdownish_keeps_svg_text_labels() {
+        let html = "<html><body><h1>SVG Heavy Heading</h1><p>SVG-BODY-MARKER</p>\
+            <svg viewBox=\"0 0 20 40\"><circle cx=\"4\" cy=\"4\" r=\"3\"/>\
+            <text x=\"2\" y=\"12\">SVGTEXT-001</text><text x=\"2\" y=\"24\">SVGTEXT-100</text></svg></body></html>";
+        let content = html_to_markdownish(html);
+        assert!(content.contains("SVGTEXT-001"), "{content}");
+        assert!(content.contains("SVGTEXT-100"), "{content}");
+        assert!(!content.contains("<circle"), "{content}");
+    }
+
+    #[test]
+    fn pdf_fetch_is_refused_without_raw() {
+        let fetch = ReadFetch {
+            final_url: "http://127.0.0.1:4711/sample.pdf".to_string(),
+            status: 200,
+            content_type: "application/pdf".to_string(),
+            success: true,
+            body: "%PDF-1.4\n1 0 obj\n<<>>\nendobj\n".to_string(),
+            truncated: false,
+        };
+        let mut options = options_from_command(&json!({})).unwrap();
+        let err = content_from_fetch(&fetch, &options).unwrap_err();
+        let lower = err.to_ascii_lowercase();
+        assert!(lower.contains("pdf"), "{err}");
+        assert!(err.contains("--raw"), "{err}");
+        options.raw = true;
+        assert_eq!(content_from_fetch(&fetch, &options).unwrap().0, "raw");
     }
 }

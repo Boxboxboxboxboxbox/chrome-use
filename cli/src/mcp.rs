@@ -69,6 +69,9 @@ const TOOL_DOWNLOAD: &str = "chrome_use_download";
 const TOOL_DOWNLOAD_URL: &str = "chrome_use_download_url";
 const TOOL_DOWNLOADS: &str = "chrome_use_downloads";
 const TOOL_DIAG_PAGES: &str = "chrome_use_diag_pages";
+const TOOL_DIALOG: &str = "chrome_use_dialog";
+const TOOL_CHALLENGE: &str = "chrome_use_challenge";
+const TOOL_STATUS: &str = "chrome_use_status";
 
 // Panel conversations only (see `panel_tools`).
 const TOOL_TASK: &str = "chrome_use_task";
@@ -851,29 +854,45 @@ fn extended_tools() -> Vec<Value> {
             ]), &[]),
         }),
         json!({
+            "name": TOOL_DIALOG,
+            "description": "Check for or answer a browser dialog: status reports an open JS alert/confirm/prompt and a native dialog; accept answers it (with promptText for a prompt); dismiss cancels it. Use it when a command hangs or reports a pending dialog.",
+            "inputSchema": build_schema(obj(&[
+                ("action", json!({ "type": "string", "enum": ["status", "accept", "dismiss"], "description": "Dialog operation. status checks without answering (default). accept confirms, optionally entering promptText in a prompt. dismiss cancels." })),
+                ("promptText", json!({ "type": "string", "description": "With action=accept: text to enter in a prompt dialog." })),
+            ]), &[]),
+        }),
+        json!({
+            "name": TOOL_CHALLENGE,
+            "description": "Check whether the active tab is a Cloudflare challenge or clearance interstitial (chrome-use cf-status): reports the challenge/clearance state before you act on the page.",
+            "inputSchema": build_schema(obj(&[]), &[]),
+        }),
+        json!({
+            "name": TOOL_STATUS,
+            "description": "Show browser automation health without contacting the session daemon (chrome-use status): Chrome, native host, the extension relay, installed CLI and extension versions, and running daemons. Use it first when browser commands hang.",
+            "inputSchema": build_schema(obj(&[]), &[]),
+        }),
+        json!({
             "name": TOOL_BATCH,
             "description": "Run browser steps you can predict in one call, in order: fill two fields and click Submit, or open a page and snapshot it. Each action is {tool, args} with exactly the arguments that tool takes alone, and runs as its own call with its own action id and recorded check. Common steps: {\"tool\":\"chrome_use_click\",\"args\":{\"selector\":\"@e1\"}} (a snapshot ref goes in selector with its @), {\"tool\":\"chrome_use_fill\",\"args\":{\"selector\":\"@e2\",\"value\":\"hello\"}}, {\"tool\":\"chrome_use_press\",\"args\":{\"key\":\"Enter\"}}, {\"tool\":\"chrome_use_expect\",\"args\":{\"kind\":\"text\",\"selector\":\"body\",\"predicate\":\"contains\",\"expected\":\"Welcome\"}}, {\"tool\":\"chrome_use_read\"}. The batch stops at the first step that fails and lists the rest as not run; a step held for the user's confirmation stops it as well, so answer that one on its own. At most 16 actions and about 90 seconds in all; a batch cannot contain a batch.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "actions": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": BATCH_MAX_ITEMS,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "tool": { "type": "string", "enum": BATCH_TOOLS },
-                                "args": { "type": "object", "description": "The tool's own arguments." },
-                            },
-                            "required": ["tool"],
-                            "additionalProperties": false,
+            // Same shared fields as every other tool: `session` applies to each
+            // step that does not set its own, `timeoutMs` bounds each step and
+            // the whole batch.
+            "inputSchema": build_schema(obj(&[
+                ("actions", json!({
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": BATCH_MAX_ITEMS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tool": { "type": "string", "enum": BATCH_TOOLS },
+                            "args": { "type": "object", "description": "The tool's own arguments." },
                         },
+                        "required": ["tool"],
+                        "additionalProperties": false,
                     },
-                },
-                "required": ["actions"],
-                "additionalProperties": false,
-            },
+                })),
+            ]), &["actions"]),
         }),
     ]
 }
@@ -937,6 +956,9 @@ fn is_known_tool(name: &str, profile: Profile) -> bool {
                 | TOOL_DOWNLOAD_URL
                 | TOOL_DOWNLOADS
                 | TOOL_DIAG_PAGES
+                | TOOL_DIALOG
+                | TOOL_CHALLENGE
+                | TOOL_STATUS
                 | TOOL_BATCH
         )
 }
@@ -1061,6 +1083,12 @@ fn step_timeout_ms(args: &Value) -> u64 {
 /// The batch's steps as `(tool, args)`, all checked before any runs.
 fn batch_steps(arguments: &Value, profile: Profile) -> Result<Vec<(String, Value)>, ProtocolError> {
     let invalid = |message: String| ProtocolError::invalid_params(message);
+    optional_string(arguments, "session")?;
+    if let Some(timeout) = optional_u64(arguments, "timeoutMs")? {
+        if timeout == 0 {
+            return Err(invalid("timeoutMs must be at least 1".into()));
+        }
+    }
     let actions = arguments
         .get("actions")
         .and_then(Value::as_array)
@@ -1103,6 +1131,17 @@ fn batch_steps(arguments: &Value, profile: Profile) -> Result<Vec<(String, Value
             return Err(invalid(format!("action {n}: args must be an object")));
         }
         normalize_step_args(tool, &mut args);
+        // The batch's top-level `session`/`timeoutMs` (shared fields every
+        // other tool takes) apply to each step that does not set its own.
+        if let Some(map) = args.as_object_mut() {
+            for key in ["session", "timeoutMs"] {
+                if !map.contains_key(key) {
+                    if let Some(value) = arguments.get(key).filter(|value| !value.is_null()) {
+                        map.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
+        }
         let timeout = step_timeout_ms(&args);
         if timeout + BATCH_STEP_OVERHEAD_MS > BATCH_BUDGET_MS {
             return Err(invalid(format!(
@@ -1358,6 +1397,9 @@ fn call_browser_tool(name: &str, arguments: &Value) -> Result<Value, ProtocolErr
         TOOL_DOWNLOAD_URL => call_download_url(arguments),
         TOOL_DOWNLOADS => call_downloads(arguments),
         TOOL_DIAG_PAGES => call_diag_pages(arguments),
+        TOOL_DIALOG => run_tool(arguments, dialog_args(arguments)?),
+        TOOL_CHALLENGE => run_tool(arguments, challenge_args(arguments)?),
+        TOOL_STATUS => run_tool(arguments, status_args(arguments)?),
         _ => unreachable!("known MCP tool missing call handler: {}", name),
     }
 }
@@ -1376,6 +1418,41 @@ fn call_confirm(arguments: &Value) -> Result<Value, ProtocolError> {
         "confirm"
     };
     run_tool(arguments, vec![verb.to_string(), id])
+}
+
+/// `dialog <status|accept|dismiss> [text]` (chrome-use dialog).
+fn dialog_args(arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    let action = optional_string(arguments, "action")?.unwrap_or_else(|| "status".to_string());
+    let action = if action.is_empty() {
+        "status".to_string()
+    } else {
+        action
+    };
+    if !matches!(action.as_str(), "status" | "accept" | "dismiss") {
+        return Err(ProtocolError::invalid_params(format!(
+            "action must be status, accept or dismiss, not {action}"
+        )));
+    }
+    let mut args = vec!["dialog".to_string(), action];
+    if let Some(text) = optional_string(arguments, "promptText")? {
+        if text.starts_with('-') {
+            return Err(ProtocolError::invalid_params(
+                "promptText must not start with '-' (it would be read as a flag)",
+            ));
+        }
+        args.push(text);
+    }
+    Ok(args)
+}
+
+/// `cf-status`: Cloudflare challenge / clearance state of the active tab.
+fn challenge_args(_arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    Ok(vec!["cf-status".to_string()])
+}
+
+/// `status`: daemon-free browser automation health.
+fn status_args(_arguments: &Value) -> Result<Vec<String>, ProtocolError> {
+    Ok(vec!["status".to_string()])
 }
 
 /// `back`, `forward`, `reload`: a bare command that may observe its effect.
@@ -3292,6 +3369,9 @@ mod tests {
         TOOL_DOWNLOAD_URL,
         TOOL_DOWNLOADS,
         TOOL_DIAG_PAGES,
+        TOOL_DIALOG,
+        TOOL_CHALLENGE,
+        TOOL_STATUS,
         TOOL_BATCH,
     ];
 
@@ -4137,5 +4217,124 @@ mod batch_and_cap_tests {
         let mut same = small.clone();
         cap_read(&mut same, 50_000);
         assert_eq!(same, small);
+    }
+}
+
+#[cfg(test)]
+mod hard_case_parity_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn ok_step(id: &str) -> Value {
+        json!({
+            "content": [{"type":"text","text":format!("chrome-use action {id}")}],
+            "structuredContent": {"chromeUseAction": {"actionId": id}, "response": {"success": true, "data": {}}},
+            "isError": false,
+        })
+    }
+
+    #[test]
+    fn batch_tool_schema_takes_top_level_session_and_timeout() {
+        let all = tools_for(Profile::All);
+        let batch = all.iter().find(|t| t["name"] == TOOL_BATCH).unwrap();
+        let props = &batch["inputSchema"]["properties"];
+        assert_eq!(props["session"]["type"], "string");
+        assert_eq!(props["timeoutMs"]["type"], "integer");
+        assert!(props.get("actions").is_some());
+    }
+
+    #[test]
+    fn batch_top_level_session_and_timeout_reach_each_step() {
+        let calls = RefCell::new(Vec::new());
+        let actions = json!({
+            "session": "s1",
+            "timeoutMs": 45000,
+            "actions": [
+                {"tool": "chrome_use_snapshot"},
+                {"tool": "chrome_use_click", "args": {"selector": "#a"}},
+                {"tool": "chrome_use_click", "args": {"selector": "#b", "session": "own"}},
+                {"tool": "chrome_use_press", "args": {"key": "Enter", "timeoutMs": 20000}}
+            ]
+        });
+        let result = call_batch(
+            &actions,
+            Profile::All,
+            |tool, args| {
+                calls.borrow_mut().push((tool.to_string(), args.clone()));
+                Ok(ok_step("11111111-1111-4111-8111-111111111111"))
+            },
+            |_| {},
+        );
+        assert!(result.is_ok());
+        let calls = calls.into_inner();
+        assert_eq!(calls[0].1["session"], "s1");
+        assert_eq!(calls[0].1["timeoutMs"], 45000);
+        assert_eq!(calls[1].1["session"], "s1");
+        assert_eq!(calls[1].1["timeoutMs"], 45000);
+        assert_eq!(calls[2].1["session"], "own");
+        assert_eq!(calls[2].1["timeoutMs"], 45000);
+        assert_eq!(calls[3].1["timeoutMs"], 20000);
+        // Without a top-level session, step args are unchanged.
+        let plain = RefCell::new(Vec::new());
+        let actions = json!({"actions":[{"tool":"chrome_use_snapshot"}]});
+        let _ = call_batch(
+            &actions,
+            Profile::All,
+            |tool, args| {
+                plain.borrow_mut().push((tool.to_string(), args.clone()));
+                Ok(ok_step("22222222-2222-4222-8222-222222222222"))
+            },
+            |_| {},
+        );
+        assert_eq!(plain.into_inner()[0].1, json!({}));
+    }
+
+    #[test]
+    fn extended_profile_exposes_dialog_challenge_and_status() {
+        let all = tools_for(Profile::All);
+        let names: Vec<&str> = all.iter().filter_map(|t| t["name"].as_str()).collect();
+        for name in [TOOL_DIALOG, TOOL_CHALLENGE, TOOL_STATUS] {
+            assert!(names.contains(&name), "extended tools missing {name}");
+            assert!(is_known_tool(name, Profile::All));
+            assert!(!is_known_tool(name, Profile::Core));
+        }
+        for name in [TOOL_DIALOG, TOOL_CHALLENGE, TOOL_STATUS] {
+            let tool = all.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(
+                tool["inputSchema"]["properties"]["session"]["type"], "string",
+                "{name}"
+            );
+            assert_eq!(
+                tool["inputSchema"]["properties"]["timeoutMs"]["type"], "integer",
+                "{name}"
+            );
+        }
+        let dialog = all.iter().find(|t| t["name"] == TOOL_DIALOG).unwrap();
+        let props = &dialog["inputSchema"]["properties"];
+        assert_eq!(props["action"]["enum"], json!(["status", "accept", "dismiss"]));
+        assert_eq!(props["promptText"]["type"], "string");
+    }
+
+    #[test]
+    fn dialog_challenge_and_status_tools_map_to_cli_commands() {
+        assert_eq!(dialog_args(&json!({})).ok().unwrap(), vec!["dialog", "status"]);
+        assert_eq!(
+            dialog_args(&json!({"action":"status"})).ok().unwrap(),
+            vec!["dialog", "status"]
+        );
+        assert_eq!(
+            dialog_args(&json!({"action":"accept","promptText":"hello"}))
+                .ok()
+                .unwrap(),
+            vec!["dialog", "accept", "hello"]
+        );
+        assert_eq!(
+            dialog_args(&json!({"action":"dismiss"})).ok().unwrap(),
+            vec!["dialog", "dismiss"]
+        );
+        assert!(dialog_args(&json!({"action":"accept","promptText":"--json"})).is_err());
+        assert!(dialog_args(&json!({"action":"bogus"})).is_err());
+        assert_eq!(challenge_args(&json!({})).ok().unwrap(), vec!["cf-status"]);
+        assert_eq!(status_args(&json!({})).ok().unwrap(), vec!["status"]);
     }
 }

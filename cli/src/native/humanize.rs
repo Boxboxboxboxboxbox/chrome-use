@@ -296,9 +296,11 @@ pub fn move_path(
 /// - `Off` takes 3–6 eased reports with no added sleeps (each still waits for
 ///   Chrome's acknowledgement, about one frame on a page with pointer
 ///   listeners), sized toward 120 px each;
-/// - `Fast` takes 4–12 reports sized toward 80 px each; its sleeps shrink in
-///   proportion to the added reports, whose acknowledgements pace the move,
-///   so a click takes about as long as before.
+/// - `Fast` takes 4–6 reports (capped): every report waits for Chrome's
+///   acknowledgement, which on a tall, DOM-heavy page costs hundreds of
+///   milliseconds, so long moves must not turn into a dozen round trips. Its
+///   sleeps shrink in proportion to the added reports, whose acknowledgements
+///   pace the move.
 pub fn move_path_at_rest(
     from: (f64, f64),
     to: (f64, f64),
@@ -327,7 +329,10 @@ pub fn move_path_at_rest(
                 // frame on a page with pointer listeners), so the extra
                 // reports already take time: shrink the sleeps in proportion
                 // to keep the move about as long as the in-motion path.
-                let s = steps_for_report_cap(dist, 80.0, 4, 12).max(moving);
+                // Cap at 6 reports: on a heavy page each report is a slow
+                // renderer round trip, and 12 of them made a click take
+                // seconds. Six still accelerate away from rest.
+                let s = steps_for_report_cap(dist, 80.0, 4, 6).max(moving);
                 (s, budget * moving as f64 / s as f64, 0.06)
             } else {
                 (moving, budget, 0.06)
@@ -395,9 +400,13 @@ pub fn scroll_segments(
     if level.is_off() {
         return vec![(total_dx, total_dy, Duration::ZERO)];
     }
+    // A long jump (a page-down flick, 1500 px or more) is two reports: more
+    // segments each cost a renderer round trip, which is hundreds of
+    // milliseconds on tall, DOM-heavy pages. Short scrolls keep the eased flick.
+    let long = total_dx.abs() + total_dy.abs() >= 1500.0;
     let (segs, base_ms) = match level {
-        HumanizeLevel::Fast => (4usize, 18.0),
-        _ => (9usize, 28.0),
+        HumanizeLevel::Fast => (if long { 2usize } else { 4 }, if long { 12.0 } else { 18.0 }),
+        _ => (if long { 2usize } else { 9 }, if long { 16.0 } else { 28.0 }),
     };
     let mut rng = Rng::new(seed);
     let mut out = Vec::with_capacity(segs);
@@ -913,15 +922,12 @@ mod rest_path_tests {
             let dist = (to.0 - from.0).hypot(to.1 - from.1);
             let moving = move_path_at_rest(from, to, HumanizeLevel::Fast, seed, false);
             let rest = move_path_at_rest(from, to, HumanizeLevel::Fast, seed, true);
-            assert!((4..=12).contains(&rest.len()), "{} steps", rest.len());
+            assert!((4..=6).contains(&rest.len()), "{} steps", rest.len());
             assert!(rest.len() >= moving.len());
             assert_eq!(*rest.last().map(|s| (s.x, s.y)).as_ref().unwrap(), to);
-            // The bow can stretch a report a little past the cap.
-            let cap = if dist * EASE_PEAK_SLOPE / 80.0 <= 12.0 {
-                95.0
-            } else {
-                dist * 0.18
-            };
+            // With at most six reports the peak eased step covers about 29% of
+            // the move; the bow can stretch a report a little past that.
+            let cap = dist * 0.40;
             assert!(
                 max_report(from, &rest) <= cap,
                 "{} > {cap}",
@@ -963,5 +969,36 @@ mod rest_path_tests {
         assert!(!pointer_at_rest());
         *last_move_slot().lock().unwrap() = Instant::now().checked_sub(REST_AFTER);
         assert!(pointer_at_rest());
+    }
+}
+
+#[cfg(test)]
+mod heavy_page_latency_tests {
+    use super::*;
+
+    #[test]
+    fn fast_rest_path_is_capped_at_six_reports() {
+        for to in [(760.0, 325.0), (1600.0, 900.0), (2400.0, 60.0)] {
+            let path = move_path_at_rest((0.0, 0.0), to, HumanizeLevel::Fast, 13, true);
+            assert!(
+                (3..=6).contains(&path.len()),
+                "{} steps for {to:?}",
+                path.len()
+            );
+            let last = path.last().unwrap();
+            assert_eq!((last.x, last.y), to);
+        }
+    }
+
+    #[test]
+    fn long_wheel_scroll_coalesces_to_two_segments() {
+        for level in [HumanizeLevel::Fast, HumanizeLevel::Human] {
+            let segs = scroll_segments(0.0, 4000.0, level, 21);
+            assert!(segs.len() <= 2, "{level:?}: {} segments", segs.len());
+            let sum: f64 = segs.iter().map(|(_, dy, _)| *dy).sum();
+            assert!((sum - 4000.0).abs() < 0.01, "{level:?}: sum {sum}");
+        }
+        let short = scroll_segments(0.0, 300.0, HumanizeLevel::Fast, 21);
+        assert!(short.len() >= 2, "short scrolls keep segmented flick");
     }
 }

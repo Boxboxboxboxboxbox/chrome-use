@@ -2953,7 +2953,124 @@ fn in_page_jump_eligible(current: &str, target: &str) -> bool {
     let mut b = to.clone();
     a.set_fragment(None);
     b.set_fragment(None);
-    a != b
+    a != b || fragment_only_navigation(current, target)
+}
+
+/// Same document, same query, target adds or changes only the `#fragment`.
+/// `Page.navigate` and the lifecycle wait treat this as a full navigation on
+/// some paths, but no new document ever loads and no load event fires.
+fn fragment_only_navigation(from: &str, to: &str) -> bool {
+    let (Ok(a), Ok(b)) = (url::Url::parse(from), url::Url::parse(to)) else {
+        return false;
+    };
+    if a.scheme() != b.scheme()
+        || a.host_str() != b.host_str()
+        || a.port_or_known_default() != b.port_or_known_default()
+        || a.username() != b.username()
+        || a.password() != b.password()
+        || a.path() != b.path()
+        || a.query() != b.query()
+    {
+        return false;
+    }
+    match b.fragment() {
+        Some(fragment) => a.fragment() != Some(fragment),
+        None => false,
+    }
+}
+
+/// Whether a page probe says the active document is Chrome's PDF viewer.
+pub(crate) fn is_pdf_viewer_probe(value: &Value) -> bool {
+    let content_type = value
+        .get("contentType")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let embed = value
+        .get("pdfEmbed")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    content_type.eq_ignore_ascii_case("application/pdf")
+        || embed.eq_ignore_ascii_case("application/pdf")
+}
+
+const PDF_VIEWER_PROBE_JS: &str = r#"(() => { const e = document.querySelector('embed[type="application/pdf"]'); return { contentType: document.contentType || '', pdfEmbed: e ? (e.getAttribute('type') || 'application/pdf') : '' }; })()"#;
+const PDF_VIEWER_NOTE: &str = "The page is a PDF. Chrome's PDF viewer is showing it, so it has no \
+HTML text to read; `read` cannot extract PDF text yet. Use a PDF text extractor, or open an HTML \
+version of the document.";
+
+/// The note for a renderer that did not answer a quick probe, naming the print
+/// preview opened by `window.print()` when a `chrome://print` target is open.
+/// `None` when the probe answered (the renderer is not blocked).
+pub(crate) fn blocked_renderer_note(probe_timed_out: bool, targets: &Value) -> Option<String> {
+    if !probe_timed_out {
+        return None;
+    }
+    let print_preview = targets
+        .get("targetInfos")
+        .and_then(Value::as_array)
+        .map(|targets| {
+            targets.iter().any(|target| {
+                let url = target.get("url").and_then(Value::as_str).unwrap_or("");
+                url.starts_with("chrome://print") || url.contains("print-preview")
+            })
+        })
+        .unwrap_or(false);
+    if print_preview {
+        Some(
+            "print_preview: the browser print preview is open (window.print()) and blocks the page \
+             renderer. Close the print dialog (press Escape), then retry the command."
+                .to_string(),
+        )
+    } else {
+        Some(
+            "renderer_blocked: the page renderer is not responding (a quick probe did not answer). \
+             A native dialog, the print preview opened by window.print(), or a long-running page \
+             script can block it. Close any open dialog or print preview, then retry."
+                .to_string(),
+        )
+    }
+}
+
+async fn renderer_probe_answers(client: &CdpClient, session_id: &str) -> bool {
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(400),
+            client.send_command(
+                "Runtime.evaluate",
+                Some(json!({ "expression": "1", "returnByValue": true, "awaitPromise": false })),
+                Some(session_id),
+            ),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+/// Probe the renderer; when it does not answer, report the print preview or a
+/// blocked renderer. `None` when the renderer is healthy.
+pub(crate) async fn renderer_blocked_note(client: &CdpClient, session_id: &str) -> Option<String> {
+    if renderer_probe_answers(client, session_id).await {
+        return None;
+    }
+    let targets = tokio::time::timeout(
+        Duration::from_millis(200),
+        client.send_command("Target.getTargets", None, None),
+    )
+    .await
+    .ok()
+    .and_then(|result| result.ok())
+    .unwrap_or(Value::Null);
+    if let Some(note) = blocked_renderer_note(true, &targets) {
+        if note.starts_with("print_preview:") {
+            return Some(note);
+        }
+    }
+    // A busy relay can delay one round trip; a truly blocked renderer never
+    // answers. Check once more before reporting a generic blocked state.
+    if renderer_probe_answers(client, session_id).await {
+        return None;
+    }
+    blocked_renderer_note(true, &targets)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7459,6 +7576,17 @@ impl BrowserManager {
         let previous_loader = previous.as_ref().map(|(l, _)| l.clone());
         let nav_started = std::time::Instant::now();
 
+        // Fragment-only navigation stays in the same document. The relay's
+        // in-page jump path above handles it when it applies; if it reaches
+        // here, remember that no load event will fire for it.
+        let fragment_only = if self.on_relay() {
+            self.get_url()
+                .await
+                .ok()
+                .is_some_and(|current| fragment_only_navigation(&current, url))
+        } else {
+            false
+        };
         let nav_result: PageNavigateResult = match self
             .client
             .send_command_typed("Page.navigate", &nav_params(), Some(&session_id))
@@ -7604,17 +7732,33 @@ impl BrowserManager {
         // Only wait for lifecycle events if Chrome created a new loader (full navigation).
         // If loader_id is None, it was a same-document navigation (e.g., hash routing)
         // which does not fire Page.loadEventFired or Page.domContentEventFired.
-        if nav_result.loader_id.is_some() && wait_until != WaitUntil::None {
+        let mut pdf_viewer = false;
+        if nav_result.loader_id.is_some() && wait_until != WaitUntil::None && !fragment_only {
             let wait_started = std::time::Instant::now();
-            if let Err(e) = self
-                .wait_for_lifecycle(
-                    wait_until,
-                    &session_id,
-                    &mut lifecycle_rx,
-                    self.default_timeout_ms,
-                )
-                .await
-            {
+            // Chrome's PDF viewer never fires the load event this wait listens
+            // for. Watch for the PDF document alongside the lifecycle wait and
+            // stop as soon as it is recognized.
+            let lifecycle = self.wait_for_lifecycle(
+                wait_until,
+                &session_id,
+                &mut lifecycle_rx,
+                self.default_timeout_ms,
+            );
+            tokio::pin!(lifecycle);
+            let pdf_watch = self.wait_for_pdf_viewer(&session_id, Duration::from_millis(2000));
+            tokio::pin!(pdf_watch);
+            let waited = tokio::select! {
+                result = &mut lifecycle => result,
+                found = &mut pdf_watch => {
+                    if found {
+                        pdf_viewer = true;
+                        Ok(())
+                    } else {
+                        lifecycle.await
+                    }
+                }
+            };
+            if let Err(e) = waited {
                 if is_debugger_access_denied(&e) {
                     return Err(e);
                 }
@@ -7656,6 +7800,9 @@ impl BrowserManager {
         // reads and turn an 8-second recovery into roughly 24 seconds. Normal
         // browser-level navigation, like direct CDP, reads the final URL/title
         // after the lifecycle wait rather than returning pre-redirect metadata.
+        if pdf_viewer {
+            nav_warning = Some(PDF_VIEWER_NOTE.to_string());
+        }
         let (page_url, title) = match nav_result.recovery_metadata() {
             Some(fallback) => (
                 if fallback.url.is_empty() {
@@ -7747,6 +7894,9 @@ impl BrowserManager {
         if !commit_verified {
             out["commit"] = json!("unverified");
         }
+        if pdf_viewer {
+            out["pdf"] = json!(true);
+        }
         Ok(out)
     }
 
@@ -7777,17 +7927,39 @@ impl BrowserManager {
             .unwrap_or(url)
             .to_string();
         let mut unfinished = None;
-        if let Err(error) = self
-            .wait_for_lifecycle_external(wait_until, &session_id, self.default_timeout_ms)
-            .await
-        {
-            let continued = self
-                .unfinished_open(url, wait_until, started, &error, &session_id, true)
-                .await?;
-            fallback = continued.observed_url.clone();
-            unfinished = Some(continued);
+        let mut pdf_viewer = false;
+        if wait_until != WaitUntil::None {
+            let lifecycle =
+                self.wait_for_lifecycle_external(wait_until, &session_id, self.default_timeout_ms);
+            tokio::pin!(lifecycle);
+            let pdf_watch = self.wait_for_pdf_viewer(&session_id, Duration::from_millis(2500));
+            tokio::pin!(pdf_watch);
+            let waited = tokio::select! {
+                result = &mut lifecycle => result,
+                found = &mut pdf_watch => {
+                    if found {
+                        pdf_viewer = true;
+                        Ok(())
+                    } else {
+                        lifecycle.await
+                    }
+                }
+            };
+            if let Err(error) = waited {
+                let continued = self
+                    .unfinished_open(url, wait_until, started, &error, &session_id, true)
+                    .await?;
+                fallback = continued.observed_url.clone();
+                unfinished = Some(continued);
+            }
         }
         let mut out = self.settle_opened_page(&fallback, unfinished).await;
+        if pdf_viewer {
+            out["pdf"] = json!(true);
+            if out.get("warning").is_none() {
+                out["warning"] = json!(PDF_VIEWER_NOTE);
+            }
+        }
         // The tab exists and is kept (settled above), but a page Chrome could
         // not load landed on its error page.
         let page_url = out
@@ -8175,6 +8347,33 @@ impl BrowserManager {
         }
         out["navigation"] = json!("in-page");
         Ok(Some(out))
+    }
+
+    /// Watch for Chrome's PDF viewer taking over the active tab after a
+    /// navigation (contentType application/pdf, or the PDF embed). PDF
+    /// documents never fire the load event `wait_for_lifecycle` listens for.
+    async fn wait_for_pdf_viewer(&self, session_id: &str, budget: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            if let Ok(Ok(reply)) = tokio::time::timeout(
+                Duration::from_millis(400),
+                self.client.send_command(
+                    "Runtime.evaluate",
+                    Some(json!({ "expression": PDF_VIEWER_PROBE_JS, "returnByValue": true, "awaitPromise": false })),
+                    Some(session_id),
+                ),
+            )
+            .await
+            {
+                if is_pdf_viewer_probe(&reply["result"]["value"]) {
+                    return true;
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
 
     async fn wait_for_lifecycle(
@@ -16145,7 +16344,8 @@ mod tests {
             "http://127.0.0.1:8/a",
             "http://127.0.0.1:8/b"
         ));
-        // Another origin, or only another fragment: not this path.
+        // Another origin is not this path; a fragment-only change is (it stays
+        // in the same document and never fires a load event).
         assert!(!in_page_jump_eligible(
             "https://a.example/x",
             "https://b.example/x"
@@ -16158,9 +16358,13 @@ mod tests {
             "http://127.0.0.1:8/a",
             "http://127.0.0.1:9/a"
         ));
-        assert!(!in_page_jump_eligible(
+        assert!(in_page_jump_eligible(
             "https://a.example/x#1",
             "https://a.example/x#2"
+        ));
+        assert!(in_page_jump_eligible(
+            "http://127.0.0.1:4713/history/hash",
+            "http://127.0.0.1:4713/history/hash#section-two"
         ));
         assert!(!in_page_jump_eligible(
             "https://a.example/x",
@@ -20419,3 +20623,52 @@ mod truthful_open_close_tests {
 #[cfg(test)]
 #[path = "tab_new_ready_tests.rs"]
 mod tab_new_ready_tests;
+
+#[cfg(test)]
+mod hard_case_nav_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fragment_only_navigation_is_detected() {
+        assert!(fragment_only_navigation(
+            "http://127.0.0.1:4713/history/hash",
+            "http://127.0.0.1:4713/history/hash#section-2"
+        ));
+        assert!(fragment_only_navigation("http://h/a", "http://h/a#x"));
+        assert!(fragment_only_navigation(
+            "http://h/a?x=1#one",
+            "http://h/a?x=1#two"
+        ));
+        assert!(!fragment_only_navigation("http://h/a#x", "http://h/a#x"));
+        assert!(!fragment_only_navigation("http://h/a#x", "http://h/a"));
+        assert!(!fragment_only_navigation("http://h/a", "http://h/b#x"));
+        assert!(!fragment_only_navigation("http://h/a", "http://h/a?q=1#x"));
+        assert!(!fragment_only_navigation("https://h/a", "http://h/a#x"));
+        assert!(!fragment_only_navigation("", "http://h/a#x"));
+    }
+
+    #[test]
+    fn pdf_viewer_probe_is_recognized() {
+        assert!(is_pdf_viewer_probe(
+            &json!({"contentType":"application/pdf","pdfEmbed":""})
+        ));
+        assert!(is_pdf_viewer_probe(
+            &json!({"contentType":"text/html","pdfEmbed":"application/pdf"})
+        ));
+        assert!(!is_pdf_viewer_probe(
+            &json!({"contentType":"text/html","pdfEmbed":""})
+        ));
+        assert!(!is_pdf_viewer_probe(&serde_json::Value::Null));
+    }
+
+    #[test]
+    fn blocked_renderer_note_names_print_preview_or_blocked_renderer() {
+        let print = json!({"targetInfos":[{"type":"page","url":"chrome://print/"}]});
+        let note = blocked_renderer_note(true, &print).expect("blocked");
+        assert!(note.contains("print preview"), "{note}");
+        let note = blocked_renderer_note(true, &json!({"targetInfos":[]})).expect("blocked");
+        assert!(note.contains("not responding"), "{note}");
+        assert_eq!(blocked_renderer_note(false, &print), None);
+    }
+}

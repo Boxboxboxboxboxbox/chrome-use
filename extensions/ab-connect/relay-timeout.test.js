@@ -34,26 +34,27 @@ test('ordinary commands keep the flat 8s budget', () => {
 
 test('a slow screenshot completes once after the ordinary deadline', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  assert.equal(SCREENSHOT_COMMAND_TIMEOUT_MS, 25000)
-  assert.equal(relayCommandBudgetMs('Page.captureScreenshot', { format: 'png' }), 25000)
-  assert.ok(SCREENSHOT_COMMAND_TIMEOUT_MS < 30000)
+  assert.equal(SCREENSHOT_COMMAND_TIMEOUT_MS, 10000)
+  assert.equal(relayCommandBudgetMs('Page.captureScreenshot', { format: 'png' }), 10000)
+  assert.ok(SCREENSHOT_COMMAND_TIMEOUT_MS < 15000)
   let dispatches = 0, recoveries = 0, finished = false
   const operation = sendTabCommand(7, 'Page.captureScreenshot', {}, undefined, {
-    sendCommand() { dispatches++; return new Promise(resolve => setTimeout(() => resolve({ data: 'png' }), 12000)) },
+    sendCommand() { dispatches++; return new Promise(resolve => setTimeout(() => resolve({ data: 'png' }), 9000)) },
     detachTab() { recoveries++ },
     recoverSessionTab() { recoveries++; return 7 },
   }).then(value => { finished = true; return value })
   await new Promise(resolve => setImmediate(resolve))
+  // Past the old 8s ordinary deadline and still within the capture budget.
   t.mock.timers.tick(8000)
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(finished, false)
-  t.mock.timers.tick(4000)
+  t.mock.timers.tick(1000)
   assert.deepEqual(await operation, { data: 'png' })
   assert.equal(dispatches, 1)
   assert.equal(recoveries, 0)
 })
 
-test('a stalled screenshot still fails without replay or recovery', async (t) => {
+test('a stalled screenshot fails at its shorter deadline with retryable isolation', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   let dispatches = 0, recoveries = 0
   const operation = sendTabCommand(7, 'Page.captureScreenshot', {}, undefined, {
@@ -61,9 +62,15 @@ test('a stalled screenshot still fails without replay or recovery', async (t) =>
     detachTab() { recoveries++ },
     recoverSessionTab() { recoveries++; return 7 },
   })
-  const rejected = assert.rejects(operation, /relay timeout after 25000ms/)
+  const rejected = assert.rejects(operation, (error) => {
+    assert.equal(isRelayTimeoutError(error), true)
+    assert.equal(error.retryable, true)
+    assert.match(error.message, /relay timeout after 10000ms/)
+    assert.match(error.message, /retry is safe/i)
+    return true
+  })
   await new Promise(resolve => setImmediate(resolve))
-  t.mock.timers.tick(25000)
+  t.mock.timers.tick(10000)
   await rejected
   assert.equal(dispatches, 1)
   assert.equal(recoveries, 0)

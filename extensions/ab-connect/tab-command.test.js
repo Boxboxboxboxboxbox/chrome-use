@@ -491,21 +491,25 @@ for (const mode of ['reject', 'throw']) {
   })
 }
 
-test('screenshot cleanup preserves pending capture and unhealthy state until an ordinary command', async () => {
+test('a timed-out capture stays isolated: no unhealthy mark, cleanup, or reset for the next call', async () => {
   const { createAttachmentHealth } = await import('./tab-command.js')
   const calls = []
   let settleCapture
   const pending = new Promise(resolve => { settleCapture = resolve })
+  const health = createAttachmentHealth()
   const deps = {
-    health: createAttachmentHealth(), commandTimeoutMs: 5,
+    health, commandTimeoutMs: 5,
     sendCommand(_target, method) { calls.push(method); return method === 'Page.captureScreenshot' ? pending : Promise.resolve({ ok: true }) },
-    async detachDebugger() { calls.push('detach') }, detachTab() {}, async attachTab() { calls.push('attach') },
+    async detachDebugger() { calls.push('detach') }, detachTab() { calls.push('detachTab') }, async attachTab() { calls.push('attach') },
   }
-  await assert.rejects(sendTabCommand(7, 'Page.captureScreenshot', {}, undefined, deps), /relay timeout/)
+  await assert.rejects(sendTabCommand(7, 'Page.captureScreenshot', {}, undefined, deps),
+    error => error.retryable === true && /retry is safe/i.test(error.message))
+  assert.equal(health.isUnhealthy(7), false)
   await sendTabCommand(7, 'Emulation.setDefaultBackgroundColorOverride', {}, undefined, deps)
   assert.deepEqual(calls, ['Page.captureScreenshot', 'Emulation.setDefaultBackgroundColorOverride'])
   await sendTabCommand(7, 'DOM.getDocument', {}, undefined, deps)
-  assert.deepEqual(calls.slice(-3), ['detach', 'attach', 'DOM.getDocument'])
+  // The pending capture did not poison the attachment: no detach/attach reset.
+  assert.deepEqual(calls, ['Page.captureScreenshot', 'Emulation.setDefaultBackgroundColorOverride', 'DOM.getDocument'])
   settleCapture({ data: 'late' })
 })
 

@@ -876,7 +876,7 @@ async fn recheck_header_wheel_point(
         ],
     )
     .await?;
-    if value.as_str() == Some("ready") {
+    if value.get("state").and_then(Value::as_str) == Some("ready") {
         return Ok(true);
     }
     if value["header"] == true {
@@ -1042,7 +1042,11 @@ async fn scroll_into_view_if_needed(
         session_id: effective_session_id,
         epoch: None,
     };
-    let mut disabled = None;
+    let state = value.get("state").and_then(Value::as_str).unwrap_or("");
+    let mut disabled = match state {
+        "disabled" | "aria-disabled" => Some(state.to_string()),
+        _ => None,
+    };
     let header_recovered = if value["header"] == true {
         let number = |name: &str| {
             value[name]
@@ -1080,12 +1084,14 @@ async fn scroll_into_view_if_needed(
         verify_live_click_target(client, &target, None).await?;
         true
     } else {
-        // Keep the existing optional disabled probe for ordinary clicks.
-        // Only an explicit header plan enters the stricter recovery protocol.
-        disabled = value
-            .as_str()
-            .filter(|status| !status.is_empty())
-            .map(String::from);
+        // A hidden target (display:none, visibility:hidden, zero size) cannot
+        // be clicked by a person. Refuse instead of reporting a click that hit
+        // nothing or fell through to DOM dispatch.
+        if state == "hidden" {
+            if let Some(refusal) = hidden_target_refusal(selector_or_ref, value) {
+                return Err(refusal.into());
+            }
+        }
         false
     };
     Ok(ScrollBeforeClick {
@@ -1097,23 +1103,31 @@ async fn scroll_into_view_if_needed(
 
 const SCROLL_AND_PROBE_DISABLED_JS: &str = r#"function(allowHeader,wheelX,wheelY) {
     const el=this.nodeType===1?this:this.parentElement;
-    if(!el)return '';
+    if(!el)return {state:'none'};
     const recheck=Number.isFinite(wheelX)&&Number.isFinite(wheelY);
     if(!recheck){try{el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});}catch(_){}}
-    if(el.matches(':disabled'))return 'disabled';
-    if(el.closest('[aria-disabled="true"]'))return 'aria-disabled';
-    if(!allowHeader)return '';
-    if(!this.isConnected || this.ownerDocument.defaultView?.document!==this.ownerDocument)return {blocked:true};
-    const doc=this.ownerDocument,w=doc.defaultView,r=el.getBoundingClientRect();
-    if(!(r.width>0&&r.height>0))return recheck?{blocked:true}:'';
+    const doc=el.ownerDocument,w=doc.defaultView;
+    const cs=w?w.getComputedStyle(el):null;
+    const r=el.getBoundingClientRect();
+    const view={
+      displayNone:!!cs&&cs.display==='none',
+      visibility:(cs&&cs.visibility)||'',
+      width:r.width,height:r.height,
+      rendered:!!cs&&cs.display!=='none'&&cs.visibility!=='hidden'&&cs.visibility!=='collapse'&&r.width>0&&r.height>0,
+    };
+    if(el.matches(':disabled'))return {state:'disabled',...view};
+    if(el.closest('[aria-disabled="true"]'))return {state:'aria-disabled',...view};
+    if(!view.rendered)return {state:'hidden',...view};
+    if(!allowHeader)return {state:'ok',...view};
+    if(!this.isConnected || doc.defaultView?.document!==doc)return {blocked:true,...view};
     const modal='dialog,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[popover]';
     if(recheck){
         const at=doc.elementFromPoint(wheelX,wheelY);
-        if(!at||el.closest(modal)||at.closest(modal)||!at.contains(el))return {blocked:true};
+        if(!at||el.closest(modal)||at.closest(modal)||!at.contains(el))return {blocked:true,...view};
     }
     const hit=doc.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
-    if(hit===el||el.contains(hit))return recheck?'ready':'';
-    if(!hit||el.closest(modal)||hit.closest(modal))return recheck?{blocked:true}:'';
+    if(hit===el||el.contains(hit))return recheck?{state:'ready',...view}:{state:'ok',...view};
+    if(!hit||el.closest(modal)||hit.closest(modal))return recheck?{blocked:true,...view}:{state:'ok',...view};
     for(let bar=hit;bar;bar=bar.parentElement){
         if(bar.contains(el))continue;
         const style=w.getComputedStyle(bar),b=bar.getBoundingClientRect();
@@ -1127,13 +1141,13 @@ const SCROLL_AND_PROBE_DISABLED_JS: &str = r#"function(allowHeader,wheelX,wheelY
         const page=scroller===doc.scrollingElement||scroller===doc.documentElement;
         const q=page?{left:0,top:0,right:w.innerWidth,bottom:w.innerHeight}:scroller.getBoundingClientRect();
         const left=Math.max(0,q.left),top=Math.max(0,q.top),right=Math.min(w.innerWidth,q.right),bottom=Math.min(w.innerHeight,q.bottom);
-        if(right<=left||bottom<=top)return recheck?{blocked:true}:'';
+        if(right<=left||bottom<=top)return recheck?{blocked:true,...view}:{state:'ok',...view};
         const x=recheck?wheelX:(left+right)/2,y=recheck?wheelY:(top+bottom)/2,at=doc.elementFromPoint(x,y);
         const controls='input,textarea,select,button,a,iframe,object,embed,video,audio,canvas,svg,[contenteditable],[role="button"],[role="slider"],[role="spinbutton"],[role="combobox"],[role="application"]';
-        if(x<left||x>=right||y<top||y>=bottom||!at||at.closest(modal)||at.closest(controls)||bar.contains(at)||!scroller.contains(at)||!at.contains(el))return recheck?{blocked:true}:'';
-        return {header:true,x,y,dy:r.top+r.height/2-(top+bottom)/2,vw:w.innerWidth,vh:w.innerHeight};
+        if(x<left||x>=right||y<top||y>=bottom||!at||at.closest(modal)||at.closest(controls)||bar.contains(at)||!scroller.contains(at)||!at.contains(el))return recheck?{blocked:true,...view}:{state:'ok',...view};
+        return {header:true,x,y,dy:r.top+r.height/2-(top+bottom)/2,vw:w.innerWidth,vh:w.innerHeight,...view};
     }
-    return recheck?{blocked:true}:'';
+    return recheck?{blocked:true,...view}:{state:'ok',...view};
 }"#;
 
 /// A click dispatched in the DOM sends no mouse event for the position marker
@@ -2321,6 +2335,16 @@ pub async fn fill_reporting(
         iframe_sessions,
     )
     .await?;
+    // A read-only or disabled field must not be edited and then reported as a
+    // success: the page did not accept the edit, so saying it did misleads the
+    // caller into acting on a value that was never stored.
+    let probe = call_on(client, &effective_session_id, &object_id, FILL_TARGET_PROBE_JS)
+        .await
+        .map(|reply| reply.result.value.unwrap_or(Value::Null))
+        .unwrap_or(Value::Null);
+    if let Some(refusal) = fill_refusal(selector_or_ref, &probe) {
+        return Err(refusal);
+    }
     let first = fill_object(client, &effective_session_id, &object_id, value).await;
     let err = match first {
         Err(e) if is_stale_object_error(&e) => e,
@@ -2436,6 +2460,61 @@ pub fn is_stale_object_error(e: &str) -> bool {
 /// [`fill_reporting`] for an element already resolved to a remote object on
 /// `session_id`, e.g. one found in a child frame's isolated world (`auth
 /// login` in a sign-in iframe, #449).
+const FILL_TARGET_PROBE_JS: &str = r#"function() {
+  const el = this.nodeType === 1 ? this : this.parentElement;
+  if (!el) return { readOnly: false, ariaReadOnly: false, disabled: false };
+  const tag = (el.tagName || '').toLowerCase();
+  const type = String((el.getAttribute && el.getAttribute('type')) || el.type || '').toLowerCase();
+  const textLike = tag === 'textarea' || (tag === 'input' && !['button','submit','reset','checkbox','radio','file','image','hidden','range','color'].includes(type));
+  return {
+    readOnly: !!(el.readOnly && (textLike || el.isContentEditable)),
+    ariaReadOnly: (el.getAttribute && el.getAttribute('aria-readonly')) === 'true',
+    disabled: !!el.disabled,
+  };
+}"#;
+
+/// Refuse a fill on a field a person cannot edit. Pure so the wording is
+/// testable without a browser.
+fn fill_refusal(selector: &str, probe: &Value) -> Option<String> {
+    let flag = |key: &str| probe.get(key).and_then(Value::as_bool) == Some(true);
+    if flag("disabled") {
+        return Some(format!(
+            "fill refused: {selector} is disabled; nothing was changed. Wait until the field can be edited and fill again."
+        ));
+    }
+    if flag("readOnly") || flag("ariaReadOnly") {
+        let what = if flag("readOnly") {
+            "read-only (readonly)"
+        } else {
+            "marked read-only (aria-readonly=\"true\")"
+        };
+        return Some(format!(
+            "fill refused: {selector} is {what}; nothing was changed. A read-only field cannot be edited by a person; do not retry the fill until the page enables editing."
+        ));
+    }
+    None
+}
+
+/// Refuse a click on an element that is not rendered (display:none,
+/// visibility:hidden, or a zero-size box). Pure for tests.
+fn hidden_target_refusal(selector: &str, probe: &Value) -> Option<String> {
+    let flag = |key: &str| probe.get(key).and_then(Value::as_bool) == Some(true);
+    let visibility = probe.get("visibility").and_then(Value::as_str).unwrap_or("");
+    let reason = if flag("displayNone") {
+        Some("display:none".to_string())
+    } else if visibility == "hidden" || visibility == "collapse" {
+        Some(format!("visibility:{visibility}"))
+    } else if probe.get("rendered").and_then(Value::as_bool) == Some(false) {
+        Some("zero size (width and height are 0)".to_string())
+    } else {
+        None
+    };
+    let reason = reason?;
+    Some(format!(
+        "click refused: {selector} is not visible ({reason}), so a person could not click it; nothing was clicked. Wait until the element is shown, or check for a hidden or duplicate element with the same selector."
+    ))
+}
+
 pub async fn fill_object(
     client: &CdpClient,
     session_id: &str,
@@ -6627,24 +6706,23 @@ async fn dispatch_click_guarded(
     };
 
     // Press
-    client
-        .send_command_typed::<_, Value>(
-            "Input.dispatchMouseEvent",
-            &DispatchMouseEventParams {
-                event_type: "mousePressed".to_string(),
-                x,
-                y,
-                button: Some(button.to_string()),
-                buttons: Some(button_value),
-                click_count: Some(click_count),
-                delta_x: None,
-                delta_y: None,
-                modifiers: None,
-                force: mouse_force("mousePressed", button_value),
-            },
-            Some(session_id),
-        )
-        .await?;
+    dispatch_mouse_event_bounded(
+        client,
+        session_id,
+        &DispatchMouseEventParams {
+            event_type: "mousePressed".to_string(),
+            x,
+            y,
+            button: Some(button.to_string()),
+            buttons: Some(button_value),
+            click_count: Some(click_count),
+            delta_x: None,
+            delta_y: None,
+            modifiers: None,
+            force: mouse_force("mousePressed", button_value),
+        },
+    )
+    .await?;
 
     // Hold briefly before releasing — a real click isn't instantaneous. Zero at
     // HumanizeLevel::Off.
@@ -6654,27 +6732,60 @@ async fn dispatch_click_guarded(
     }
 
     // Release
-    client
-        .send_command_typed::<_, Value>(
-            "Input.dispatchMouseEvent",
-            &DispatchMouseEventParams {
-                event_type: "mouseReleased".to_string(),
-                x,
-                y,
-                button: Some(button.to_string()),
-                buttons: Some(0),
-                click_count: Some(click_count),
-                delta_x: None,
-                delta_y: None,
-                modifiers: None,
-                force: mouse_force("mouseReleased", 0),
-            },
-            Some(session_id),
-        )
-        .await?;
+    dispatch_mouse_event_bounded(
+        client,
+        session_id,
+        &DispatchMouseEventParams {
+            event_type: "mouseReleased".to_string(),
+            x,
+            y,
+            button: Some(button.to_string()),
+            buttons: Some(0),
+            click_count: Some(click_count),
+            delta_x: None,
+            delta_y: None,
+            modifiers: None,
+            force: mouse_force("mouseReleased", 0),
+        },
+    )
+    .await?;
 
     wait_for_paint_settled(client, session_id).await;
     Ok(())
+}
+
+/// Dispatch one mouse event with a bounded wait. `window.print()` inside a
+/// click handler blocks the renderer until the browser print preview closes,
+/// so the CDP acknowledgement waits with it. Stop waiting early when the
+/// renderer is blocked and return the print-preview state; a merely slow round
+/// trip (busy relay) keeps waiting for the original dispatch.
+async fn dispatch_mouse_event_bounded(
+    client: &CdpClient,
+    session_id: &str,
+    params: &DispatchMouseEventParams,
+) -> Result<(), String> {
+    let mut dispatch = Box::pin(client.send_command_typed::<_, Value>(
+        "Input.dispatchMouseEvent",
+        params,
+        Some(session_id),
+    ));
+    match tokio::time::timeout(Duration::from_millis(800), &mut dispatch).await {
+        Ok(result) => result.map(|_| ()),
+        Err(_) => {
+            if let Some(note) = super::browser::renderer_blocked_note(client, session_id).await {
+                return Err(format!(
+                    "{note} The click was sent, but its result could not be confirmed while the renderer is blocked; close the print preview or dialog and check the page before retrying."
+                ));
+            }
+            match tokio::time::timeout(Duration::from_secs(30), dispatch).await {
+                Ok(result) => result.map(|_| ()),
+                Err(_) => Err(
+                    "action_outcome_unknown: click dispatch did not finish within 30s; the click may or may not have reached the page. Check the page before retrying."
+                        .to_string(),
+                ),
+            }
+        }
+    }
 }
 
 fn char_to_key_info(ch: char) -> (String, String, i32) {
@@ -9075,5 +9186,43 @@ mod click_retry_tests {
             })
             .count();
         assert_eq!(presses, 0, "must not retry without document identity");
+    }
+}
+
+#[cfg(test)]
+mod hard_case_target_check_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn read_only_and_disabled_fills_are_refused() {
+        let ro = json!({"readOnly":true,"ariaReadOnly":false,"disabled":false});
+        let err = fill_refusal("#ro", &ro).expect("read-only refusal");
+        assert!(err.contains("read-only"), "{err}");
+        assert!(err.contains("#ro"), "{err}");
+        let dis = json!({"readOnly":false,"ariaReadOnly":false,"disabled":true});
+        assert!(fill_refusal("#dis", &dis).unwrap().contains("disabled"));
+        let aria = json!({"readOnly":false,"ariaReadOnly":true,"disabled":false});
+        assert!(fill_refusal("#aria", &aria).unwrap().contains("read-only"));
+        let ok = json!({"readOnly":false,"ariaReadOnly":false,"disabled":false});
+        assert_eq!(fill_refusal("#ok", &ok), None);
+    }
+
+    #[test]
+    fn hidden_click_targets_are_refused() {
+        let hidden = json!({"displayNone":true,"visibility":"visible","rendered":false,"width":0.0,"height":0.0});
+        let err = hidden_target_refusal("#hidden-btn", &hidden).expect("hidden refusal");
+        assert!(err.contains("not visible"), "{err}");
+        assert!(err.contains("display:none"), "{err}");
+        let vis = json!({"displayNone":false,"visibility":"hidden","rendered":false,"width":80.0,"height":24.0});
+        assert!(hidden_target_refusal("#vis", &vis)
+            .unwrap()
+            .contains("visibility:hidden"));
+        let zero = json!({"displayNone":false,"visibility":"visible","rendered":false,"width":0.0,"height":0.0});
+        assert!(hidden_target_refusal("#zero", &zero)
+            .unwrap()
+            .contains("not visible"));
+        let ok = json!({"displayNone":false,"visibility":"visible","rendered":true,"width":80.0,"height":24.0});
+        assert_eq!(hidden_target_refusal("#ok", &ok), None);
     }
 }
